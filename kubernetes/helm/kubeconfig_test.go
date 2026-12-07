@@ -39,7 +39,7 @@ func TestRESTClientGetterMergesMultipleKubeConfigPaths(t *testing.T) {
 	first := writeKubeConfig(t, dir, "first", "https://first.example.com")
 	second := writeKubeConfig(t, dir, "second", "https://second.example.com")
 
-	getter := newRESTClientGetter(first+string(os.PathListSeparator)+second, "kubeshark")
+	getter := newRESTClientGetter(first+string(os.PathListSeparator)+second, "", "kubeshark")
 
 	rawConfig, err := getter.ToRawKubeConfigLoader().RawConfig()
 	if err != nil {
@@ -60,11 +60,25 @@ func TestRESTClientGetterMergesMultipleKubeConfigPaths(t *testing.T) {
 	}
 }
 
+func TestRESTClientGetterUsesConfiguredContext(t *testing.T) {
+	dir := t.TempDir()
+	first := writeKubeConfig(t, dir, "first", "https://first.example.com")
+	second := writeKubeConfig(t, dir, "second", "https://second.example.com")
+
+	restConfig, err := newRESTClientGetter(first+string(os.PathListSeparator)+second, "second", "kubeshark").ToRESTConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restConfig.Host != "https://second.example.com" {
+		t.Errorf("expected the configured context's cluster, got host %q", restConfig.Host)
+	}
+}
+
 func TestRESTClientGetterUsesNamespace(t *testing.T) {
 	dir := t.TempDir()
 	path := writeKubeConfig(t, dir, "only", "https://only.example.com")
 
-	namespace, _, err := newRESTClientGetter(path, "kubeshark").ToRawKubeConfigLoader().Namespace()
+	namespace, _, err := newRESTClientGetter(path, "", "kubeshark").ToRawKubeConfigLoader().Namespace()
 	if err != nil {
 		t.Fatal(err)
 	}

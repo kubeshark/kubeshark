@@ -1,39 +1,24 @@
 package helm
 
 import (
-	"path/filepath"
-
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/clientcmd"
-	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+
+	"github.com/kubeshark/kubeshark/kubernetes"
 )
 
-// restClientGetter gives Helm a Kubernetes client built from a kubeconfig path
-// list, such as the value of $KUBECONFIG. Helm's own config flags treat the whole
-// value as a single file name, so a list of paths fails with "no such file".
+// restClientGetter loads kubeconfig the same way as the Kubernetes provider. Helm's own
+// config flags read a $KUBECONFIG path list as a single file name.
 type restClientGetter struct {
 	loader clientcmd.ClientConfig
 }
 
-func newRESTClientGetter(kubeConfigPath string, namespace string) *restClientGetter {
-	loadingRules := &clientcmd.ClientConfigLoadingRules{}
-	if paths := filepath.SplitList(kubeConfigPath); len(paths) <= 1 {
-		loadingRules.ExplicitPath = kubeConfigPath
-	} else {
-		loadingRules.Precedence = paths
-	}
-
-	overrides := &clientcmd.ConfigOverrides{
-		Context: clientcmdapi.Context{Namespace: namespace},
-	}
-
-	return &restClientGetter{
-		loader: clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides),
-	}
+func newRESTClientGetter(kubeConfigPath string, contextName string, namespace string) *restClientGetter {
+	return &restClientGetter{loader: kubernetes.LoadClientConfig(kubeConfigPath, contextName, namespace)}
 }
 
 func (g *restClientGetter) ToRESTConfig() (*rest.Config, error) {
