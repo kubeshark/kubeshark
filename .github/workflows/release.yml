@@ -22,10 +22,10 @@ jobs:
       version: ${{ steps.version.outputs.tag }}
     steps:
       - name: Check out the repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
 
@@ -113,22 +113,6 @@ jobs:
       contents: read  # Download the release binaries.
       id-token: write # Sign with this workflow's identity.
     steps:
-      # The action checks the packslip binary only against jdx/packslip as a
-      # whole, and release assets can be replaced, so pin the bytes here.
-      # Bump PACKSLIP_VERSION and PACKSLIP_SHA256 with the action pin.
-      - name: Install packslip
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PACKSLIP_VERSION: 1.5.1
-          PACKSLIP_SHA256: d401822be0f4c0494dde170657499fc197709b530e18b547906dafe05c155d45
-        run: |
-          dir="${RUNNER_TEMP}/packslip-pinned"
-          asset="packslip-v${PACKSLIP_VERSION}-linux-x64.tar.xz"
-          gh release download "v${PACKSLIP_VERSION}" --repo jdx/packslip \
-            --pattern "$asset" --dir "$dir"
-          echo "${PACKSLIP_SHA256}  ${dir}/${asset}" | sha256sum --check -
-          tar -xJf "${dir}/${asset}" -C "$dir" --strip-components=1
-
       # kubeshark.exe's name says neither its platform nor that it is the
       # program itself rather than an installer, so a manifest states both.
       - name: Download the release binaries
@@ -147,10 +131,9 @@ jobs:
           format = "raw"
           TOML
 
-      - uses: jdx/packslip@22be7aeb840156291e1ae795ca37b36a2dc1969c # v1.5.1
+      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
         id: packslip
         with:
-          packslip-path: ${{ runner.temp }}/packslip-pinned/packslip
           artifacts: bin/kubeshark_linux_amd64 bin/kubeshark_linux_arm64 bin/kubeshark_darwin_amd64 bin/kubeshark_darwin_arm64 bin/kubeshark.exe
           manifest: ${{ runner.temp }}/packslip.toml
           bin: kubeshark
@@ -163,7 +146,7 @@ jobs:
             skill/network-rca=repo:skills/network-rca
             skill/security-audit=repo:skills/security-audit
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packslip-bundle
           path: ${{ steps.packslip.outputs.bundle }}
@@ -179,7 +162,7 @@ jobs:
     permissions:
       contents: write # Upload the bundle to the release.
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packslip-bundle
       - name: Upload the bundle
