@@ -21,6 +21,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/kubeshark/kubeshark/config"
 	"github.com/kubeshark/kubeshark/misc"
@@ -37,7 +38,7 @@ type Provider struct {
 }
 
 func NewProvider(kubeConfigPath string, contextName string) (*Provider, error) {
-	kubernetesConfig := loadKubernetesConfiguration(kubeConfigPath, contextName)
+	kubernetesConfig := LoadClientConfig(kubeConfigPath, contextName, "")
 	restClientConfig, err := kubernetesConfig.ClientConfig()
 	if err != nil {
 		if clientcmd.IsEmptyConfig(err) {
@@ -270,7 +271,7 @@ func ValidateKubernetesVersion(serverVersionSemVer *semver.SemVersion) error {
 	return nil
 }
 
-func loadKubernetesConfiguration(kubeConfigPath string, context string) clientcmd.ClientConfig {
+func LoadClientConfig(kubeConfigPath string, contextName string, namespace string) clientcmd.ClientConfig {
 	configPathList := filepath.SplitList(kubeConfigPath)
 	configLoadingRules := &clientcmd.ClientConfigLoadingRules{}
 	if len(configPathList) <= 1 {
@@ -278,11 +279,11 @@ func loadKubernetesConfiguration(kubeConfigPath string, context string) clientcm
 	} else {
 		configLoadingRules.Precedence = configPathList
 	}
-	contextName := context
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		configLoadingRules,
 		&clientcmd.ConfigOverrides{
 			CurrentContext: contextName,
+			Context:        clientcmdapi.Context{Namespace: namespace},
 		},
 	)
 }
