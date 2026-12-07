@@ -15,9 +15,7 @@ jobs:
     name: Build and publish a new release
     runs-on: ubuntu-latest
     permissions:
-      contents: write          # Create the release and upload its assets.
-      id-token: write          # Sign the build provenance below.
-      attestations: write      # Store that provenance.
+      contents: write
     outputs:
       version: ${{ steps.version.outputs.tag }}
     steps:
@@ -42,20 +40,19 @@ jobs:
       - name: Build
         run: make build-all VER='${{ steps.version.outputs.tag }}' BUILD_TIMESTAMP='${{ steps.version.outputs.build_timestamp }}'
 
-      # Attest the binaries from the bytes this job just built, so the
-      # packslip job below links this provenance instead of attesting copies
-      # it downloads back from the release.
-      # A Sigstore outage must not stop the release, so this step may fail.
-      - name: Attest the release binaries
+      - name: Keep the built binaries for attestation
         continue-on-error: true
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          subject-path: |
+          name: release-binaries
+          path: |
             bin/kubeshark_linux_amd64
             bin/kubeshark_linux_arm64
             bin/kubeshark_darwin_amd64
             bin/kubeshark_darwin_arm64
             bin/kubeshark.exe
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Log the version into a .txt file
         shell: bash
@@ -95,78 +92,27 @@ jobs:
     with:
       release_tag: ${{ needs.release.outputs.version }}
 
-  # A packslip is the release's signed inventory: each binary's digest and
-  # platform, signed with this workflow's identity, plus where to get shell
-  # completions and the AI skills for the same version. Installers such as
-  # mise check downloads against it. See https://packslip.dev.
-  #
-  # Signing runs in a job that can only read the release, and a second job
-  # uploads the one bundle file. Neither job can stop the release or the MCP
-  # Registry publish: a packslip failure just means this release has none.
-  packslip:
-    name: Sign a packslip
+  # OIDC stays out of the release job so the build and third-party actions there cannot mint tokens.
+  attest:
+    name: Attest the release binaries
     needs: [release]
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 10
     permissions:
-      contents: read  # Download the release binaries.
-      id-token: write # Sign with this workflow's identity.
-    steps:
-      # kubeshark.exe's name says neither its platform nor that it is the
-      # program itself rather than an installer, so a manifest states both.
-      - name: Download the release binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.version }}
-        run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir bin \
-            -p kubeshark_linux_amd64 -p kubeshark_linux_arm64 \
-            -p kubeshark_darwin_amd64 -p kubeshark_darwin_arm64 -p kubeshark.exe
-          cat > "$RUNNER_TEMP/packslip.toml" <<'TOML'
-          [[artifact]]
-          path = "bin/kubeshark.exe"
-          os = "windows"
-          arch = "x86_64"
-          format = "raw"
-          TOML
-
-      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
-        id: packslip
-        with:
-          artifacts: bin/kubeshark_linux_amd64 bin/kubeshark_linux_arm64 bin/kubeshark_darwin_amd64 bin/kubeshark_darwin_arm64 bin/kubeshark.exe
-          manifest: ${{ runner.temp }}/packslip.toml
-          bin: kubeshark
-          attest: link
-          upload: false
-          resources: |
-            completion/bash,zsh,fish,powershell=exec:kubeshark completion {shell}
-            skill/install=repo:skills/install
-            skill/kfl=repo:skills/kfl
-            skill/network-rca=repo:skills/network-rca
-            skill/security-audit=repo:skills/security-audit
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: packslip-bundle
-          path: ${{ steps.packslip.outputs.bundle }}
-          if-no-files-found: error
-
-  publish-packslip:
-    name: Upload the packslip
-    needs: [release, packslip]
-    if: needs.packslip.result == 'success'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 5
-    permissions:
-      contents: write # Upload the bundle to the release.
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: packslip-bundle
-      - name: Upload the bundle
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.version }}
-        run: gh release upload "$TAG" packslip.sigstore.json --repo "$GITHUB_REPOSITORY"
+          name: release-binaries
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            kubeshark_linux_amd64
+            kubeshark_linux_arm64
+            kubeshark_darwin_amd64
+            kubeshark_darwin_arm64
+            kubeshark.exe
