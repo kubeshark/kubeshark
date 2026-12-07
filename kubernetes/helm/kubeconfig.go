@@ -1,6 +1,8 @@
 package helm
 
 import (
+	"sync"
+
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -11,10 +13,13 @@ import (
 	"github.com/kubeshark/kubeshark/kubernetes"
 )
 
-// restClientGetter loads kubeconfig the same way as the Kubernetes provider. Helm's own
-// config flags read a $KUBECONFIG path list as a single file name.
+// Helm's own config flags read a $KUBECONFIG path list as a single file name.
 type restClientGetter struct {
 	loader clientcmd.ClientConfig
+
+	mu              sync.Mutex
+	discoveryClient discovery.CachedDiscoveryInterface
+	restMapper      meta.RESTMapper
 }
 
 func newRESTClientGetter(kubeConfigPath string, contextName string, namespace string) *restClientGetter {
@@ -26,6 +31,17 @@ func (g *restClientGetter) ToRESTConfig() (*rest.Config, error) {
 }
 
 func (g *restClientGetter) ToDiscoveryClient() (discovery.CachedDiscoveryInterface, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.discoveryClientLocked()
+}
+
+func (g *restClientGetter) discoveryClientLocked() (discovery.CachedDiscoveryInterface, error) {
+	if g.discoveryClient != nil {
+		return g.discoveryClient, nil
+	}
+
 	config, err := g.ToRESTConfig()
 	if err != nil {
 		return nil, err
@@ -36,16 +52,25 @@ func (g *restClientGetter) ToDiscoveryClient() (discovery.CachedDiscoveryInterfa
 		return nil, err
 	}
 
-	return memory.NewMemCacheClient(client), nil
+	g.discoveryClient = memory.NewMemCacheClient(client)
+	return g.discoveryClient, nil
 }
 
 func (g *restClientGetter) ToRESTMapper() (meta.RESTMapper, error) {
-	client, err := g.ToDiscoveryClient()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.restMapper != nil {
+		return g.restMapper, nil
+	}
+
+	client, err := g.discoveryClientLocked()
 	if err != nil {
 		return nil, err
 	}
 
-	return restmapper.NewDeferredDiscoveryRESTMapper(client), nil
+	g.restMapper = restmapper.NewDeferredDiscoveryRESTMapper(client)
+	return g.restMapper, nil
 }
 
 func (g *restClientGetter) ToRawKubeConfigLoader() clientcmd.ClientConfig {
