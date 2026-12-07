@@ -33,6 +33,9 @@ tap:
         secretKey: ""
         roleArn: ""
         externalId: ""
+        endpoint: ""
+        forcePathStyle: false
+        insecureSkipVerify: false
       azblob:
         storageAccount: ""
         container: ""
