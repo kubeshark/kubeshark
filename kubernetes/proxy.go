@@ -31,12 +31,7 @@ func StartProxy(kubernetesProvider *Provider, proxyHost string, srcPort uint16, 
 		Int("src-port", int(srcPort)).
 		Msg("Starting proxy...")
 
-	filter := &proxy.FilterServer{
-		AcceptPaths:   proxy.MakeRegexpArrayOrDie(proxy.DefaultPathAcceptRE),
-		RejectPaths:   proxy.MakeRegexpArrayOrDie(proxy.DefaultPathRejectRE),
-		AcceptHosts:   proxy.MakeRegexpArrayOrDie("^.*"),
-		RejectMethods: proxy.MakeRegexpArrayOrDie(proxy.DefaultMethodRejectRE),
-	}
+	filter := newProxyFilter(proxyHost)
 
 	proxyHandler, err := proxy.NewProxyHandler(k8sProxyApiPrefix, filter, &kubernetesProvider.clientConfig, time.Second*2, false)
 	if err != nil {
@@ -77,17 +72,33 @@ func GetHubUrl() string {
 	return fmt.Sprintf("%s/api", GetProxyOnPort(config.Config.Tap.Proxy.Front.Port))
 }
 
+// Only loopback names, IP literals and the bind host are accepted, so a DNS-rebound name cannot reach the proxy.
+func newProxyFilter(proxyHost string) *proxy.FilterServer {
+	return &proxy.FilterServer{
+		AcceptPaths: proxy.MakeRegexpArrayOrDie(proxy.DefaultPathAcceptRE),
+		RejectPaths: proxy.MakeRegexpArrayOrDie(proxy.DefaultPathRejectRE),
+		AcceptHosts: []*regexp.Regexp{
+			regexp.MustCompile(`^localhost$`),
+			regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`),
+			regexp.MustCompile(`^\[?[0-9a-fA-F]*:[0-9a-fA-F:.]*\]?$`),
+			regexp.MustCompile("^" + regexp.QuoteMeta(proxyHost) + "$"),
+		},
+		RejectMethods: proxy.MakeRegexpArrayOrDie(proxy.DefaultMethodRejectRE),
+	}
+}
+
+func isSameOrigin(origin string, host string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && strings.EqualFold(u.Host, host)
+}
+
 func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, selfNamespace string, selfServiceName string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := allowedCORSOrigin(r)
-		if origin == "" && r.Header.Get("Origin") != "" {
-			// The response is produced with the operator's kubeconfig
-			// credentials; never let a foreign page read it.
-			http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
-			return
-		}
-
-		if origin != "" {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if !isSameOrigin(origin, r.Host) {
+				http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
+				return
+			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Add("Vary", "Origin")
