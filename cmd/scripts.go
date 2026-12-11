@@ -209,29 +209,24 @@ func watchScripts(ctx context.Context, provider *kubernetes.Provider, block bool
 		log.Error().Err(err).Send()
 		return
 	}
-	if block {
+
+	if source := config.Config.Scripting.Source; source != "" {
+		if err := watcher.Add(source); err != nil {
+			log.Error().Err(err).Str("folder", source).Msg("Failed to add scripting source to watcher")
+			_ = watcher.Close()
+			return
+		}
+	}
+	for _, source := range config.Config.Scripting.Sources {
+		if err := watcher.Add(source); err != nil {
+			log.Error().Err(err).Str("folder", source).Msg("Failed to add scripting source to watcher")
+		}
+	}
+
+	log.Info().Str("folder", config.Config.Scripting.Source).Interface("folders", config.Config.Scripting.Sources).Msg("Watching scripts against changes:")
+
+	watch := func() {
 		defer watcher.Close()
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt)
-
-	go func() {
-		<-signalChan
-		log.Debug().Msg("Received interrupt, stopping script watch.")
-		cancel()
-		watcher.Close()
-	}()
-
-	if err := watcher.Add(config.Config.Scripting.Source); err != nil {
-		log.Error().Err(err).Msg("Failed to add scripting source to watcher")
-		return
-	}
-
-	go func() {
 		for {
 			select {
 			case <-ctx.Done():
@@ -239,7 +234,10 @@ func watchScripts(ctx context.Context, provider *kubernetes.Provider, block bool
 				return
 
 			// watch for events
-			case event := <-watcher.Events:
+			case event, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
 				if !strings.HasSuffix(event.Name, "js") {
 					log.Info().Str("file", event.Name).Msg("Ignoring file")
 					continue
@@ -294,22 +292,12 @@ func watchScripts(ctx context.Context, provider *kubernetes.Provider, block bool
 				log.Error().Err(err).Msg("Watcher error encountered")
 			}
 		}
-	}()
-
-	if err := watcher.Add(config.Config.Scripting.Source); err != nil {
-		log.Error().Err(err).Send()
 	}
-
-	for _, source := range config.Config.Scripting.Sources {
-		if err := watcher.Add(source); err != nil {
-			log.Error().Err(err).Send()
-		}
-	}
-
-	log.Info().Str("folder", config.Config.Scripting.Source).Interface("folders", config.Config.Scripting.Sources).Msg("Watching scripts against changes:")
 
 	if block {
-		<-ctx.Done()
+		watch()
+	} else {
+		go watch()
 	}
 }
 
