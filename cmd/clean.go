@@ -23,10 +23,9 @@ var cleanCmd = &cobra.Command{
 			config.Config.Tap.Release.Namespace,
 		).Uninstall()
 		if err != nil {
-			log.Error().Err(err).Send()
-		} else {
-			log.Info().Msgf("Uninstalled the Helm release: %s", resp.Release.Name)
+			return err
 		}
+		log.Info().Msgf("Uninstalled the Helm release: %s", resp.Release.Name)
 		return nil
 	},
 }
