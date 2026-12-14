@@ -113,8 +113,9 @@ and restart. Proxy mode (default, with kube access) mints the `kubeshark-cli`
 token automatically and **auto-renews** it, so long-running sessions don't expire.
 
 Hub requests follow redirects only within the original origin (scheme, hostname,
-and effective port). Cross-origin redirects, including HTTPS-to-HTTP downgrades,
-fail before sending Hub credentials or tool-call bodies to the destination.
+and effective port), plus an upgrade from `http` on port 80 to `https` on port 443
+of the same hostname. Other cross-origin redirects, including HTTPS-to-HTTP
+downgrades, fail before sending Hub credentials or tool-call bodies to the destination.
 Use the final Hub URL with `--url` rather than an address that redirects to another
 origin. SSO redirects (302/303) still return an authentication-required response.
 
