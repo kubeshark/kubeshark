@@ -102,6 +102,24 @@ func TestRerouteSelfAPIAllowsSameOrigin(t *testing.T) {
 	}
 }
 
+func TestRerouteSelfAPIForwardsBrowserHost(t *testing.T) {
+	forwardedHost := ""
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwardedHost = r.Header.Get("X-Forwarded-Host")
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8899/api/ws", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:8899")
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	rec := httptest.NewRecorder()
+
+	getRerouteHttpHandlerSelfAPI(upstream, testProxiedPath).ServeHTTP(rec, req)
+
+	if forwardedHost != "127.0.0.1:8899" {
+		t.Fatalf("X-Forwarded-Host = %q, want the host the browser connected to", forwardedHost)
+	}
+}
+
 func TestRerouteSelfAPIConfinesPathToHubService(t *testing.T) {
 	tests := []struct {
 		name     string

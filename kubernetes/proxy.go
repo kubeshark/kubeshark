@@ -130,6 +130,9 @@ func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, proxiedPath string)
 			return
 		}
 
+		// The API server replaces Host, so the Hub needs this to check a browser's Origin.
+		r.Header.Set("X-Forwarded-Host", r.Host)
+
 		// Links and redirects rewritten by the API server already carry the service proxy path.
 		if r.URL.Path != proxiedPath && !strings.HasPrefix(r.URL.Path, proxiedPath+"/") {
 			r.URL.Path = proxiedPath + r.URL.Path
