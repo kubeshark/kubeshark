@@ -965,11 +965,7 @@ func mcpDownloadDir() string {
 	return "."
 }
 
-// secureDownloadDest resolves the caller-supplied download destination to an
-// absolute path confined to baseDir. An empty dest falls back to the base name
-// of the Hub file path. Containment is enforced by secureDestPath, so
-// download_file cannot be coerced (e.g. via an induced agent) into writing to
-// arbitrary locations. See CWE-22.
+// secureDownloadDest confines dest to baseDir, defaulting to the base name of the Hub file path.
 func secureDownloadDest(baseDir, dest, filePath string) (string, error) {
 	if dest == "" {
 		dest = path.Base(filePath)

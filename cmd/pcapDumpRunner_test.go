@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,8 +35,7 @@ func TestFilterPcapFiles_RejectsUnusableNames(t *testing.T) {
 func TestFilterPcapFiles_CutoffShortTimestamp(t *testing.T) {
 	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	// A name the pod controls whose trailing segment is shorter than the
-	// timestamp the filter slices out of it.
+	// Trailing segments shorter than the timestamp the filter slices out.
 	kept, _ := filterPcapFiles("worker-abc", []string{"a-b", "worker-x"}, &cutoff)
 
 	if len(kept) != 0 {
@@ -64,7 +64,10 @@ func TestIsPlainFileName(t *testing.T) {
 		}
 	}
 
-	invalid := []string{"", ".", "..", "/abs.pcap", "a/b.pcap", "../b.pcap", "./b.pcap"}
+	invalid := []string{"", ".", "..", "/abs.pcap", "a/b.pcap", "../b.pcap", "./b.pcap", "a/"}
+	if runtime.GOOS == "windows" {
+		invalid = append(invalid, "CON", "NUL", "nul.pcap", "COM1", "LPT1", "x:stream", `a\b.pcap`, `C:b.pcap`)
+	}
 	for _, name := range invalid {
 		if isPlainFileName(name) {
 			t.Errorf("Expected %q to be rejected", name)
@@ -75,13 +78,17 @@ func TestIsPlainFileName(t *testing.T) {
 func TestSecureDestPath_ConfinesToBase(t *testing.T) {
 	base := t.TempDir()
 	outside := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("Failed to resolve base: %v", err)
+	}
 
 	ok, err := secureDestPath(base, "data.pcap")
 	if err != nil {
 		t.Fatalf("Expected a plain name to resolve, got %v", err)
 	}
-	if filepath.Dir(ok) != filepath.Clean(base) && !pathContained(base, ok) {
-		t.Errorf("Resolved path %q is not inside %q", ok, base)
+	if want := filepath.Join(realBase, "data.pcap"); ok != want {
+		t.Errorf("Expected %q, got %q", want, ok)
 	}
 
 	for _, dest := range []string{
@@ -122,17 +129,48 @@ func TestSecureDestPath_RejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
-// copyFileFromPod must refuse a traversing source name before it builds the
-// in-pod path and execs, which is why a nil client is enough here.
-func TestCopyFileFromPod_RejectsTraversingSrcFile(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), "out.pcap")
-
-	err := copyFileFromPod(context.Background(), nil, nil, &PodFileInfo{}, "../../etc/shadow", dest)
-	if err == nil {
-		t.Fatal("Expected a traversing srcFile to be refused")
+// A nil client suffices: the existing destination must be refused before any exec.
+func TestCopyFileFromPod_KeepsExistingDest(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), ".bashrc")
+	if err := os.WriteFile(dest, []byte("original"), 0o600); err != nil {
+		t.Fatalf("Failed to seed existing file: %v", err)
 	}
-	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
-		t.Error("Destination file was created despite the refusal")
+
+	err := copyFileFromPod(context.Background(), nil, nil, &PodFileInfo{}, ".bashrc", dest)
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("Expected an already-exists error, got %v", err)
+	}
+	if content, err := os.ReadFile(dest); err != nil || string(content) != "original" {
+		t.Errorf("Existing file was modified: %q, err %v", content, err)
+	}
+}
+
+func TestMergePCAPs_RefusesExistingOrSymlinkedOutput(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("original"), 0o600); err != nil {
+		t.Fatalf("Failed to seed victim file: %v", err)
+	}
+	target := filepath.Join(dir, "target")
+	outputs := []string{victim}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(dir, "merged.pcap")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("Failed to create symlink: %v", err)
+		}
+		outputs = append(outputs, link)
+	}
+
+	for _, out := range outputs {
+		if err := mergePCAPs(out, nil); err == nil {
+			t.Errorf("Expected merging into %q to be refused", out)
+		}
+	}
+	if content, err := os.ReadFile(victim); err != nil || string(content) != "original" {
+		t.Errorf("Victim file was modified: %q, err %v", content, err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Error("Merge followed the symlink and created its target")
 	}
 }
 

@@ -8,16 +8,7 @@ import (
 	"strings"
 )
 
-// secureDestPath resolves dest to an absolute path confined to baseDir. A dest
-// (absolute or relative) that resolves outside baseDir via "../" traversal is
-// rejected, so a destination taken from an untrusted source cannot redirect a
-// write to an arbitrary location such as ~/.ssh/authorized_keys or
-// ~/.kube/config. See CWE-22.
-//
-// Containment is checked twice: once lexically, then again after resolving
-// symlinks, so a symlinked subdirectory (or a symlinked dest itself) inside the
-// base cannot redirect the write outside it. Callers that create the file
-// should open it with createNoFollow to narrow the remaining TOCTOU window.
+// secureDestPath resolves dest to an absolute path that stays inside baseDir even after resolving symlinks.
 func secureDestPath(baseDir, dest string) (string, error) {
 	if dest == "" {
 		return "", errors.New("empty destination")
@@ -26,9 +17,7 @@ func secureDestPath(baseDir, dest string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve base directory: %w", err)
 	}
-	// Resolve symlinks in the base itself, so the comparison below is between
-	// real paths. The base may legitimately be a symlink (e.g. /tmp on macOS,
-	// which is a link to /private/tmp).
+	// The base may itself be a symlink, e.g. /tmp on macOS.
 	if resolvedBase, err := filepath.EvalSymlinks(absBase); err == nil {
 		absBase = resolvedBase
 	}
@@ -51,8 +40,7 @@ func secureDestPath(baseDir, dest string) (string, error) {
 	return full, nil
 }
 
-// pathContained reports whether target is base itself or lies beneath it. Both
-// arguments must already be absolute and symlink-resolved.
+// pathContained reports whether the absolute, resolved target is base or lies beneath it.
 func pathContained(base, target string) bool {
 	rel, err := filepath.Rel(base, target)
 	if err != nil {
@@ -61,10 +49,7 @@ func pathContained(base, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
-// resolveSymlinkedPath resolves symlinks in the deepest existing ancestor of p
-// and re-appends the trailing components that do not exist yet.
-// filepath.EvalSymlinks fails outright on a path that does not exist, which is
-// the normal case for a download destination, hence the walk upwards.
+// resolveSymlinkedPath resolves symlinks in the deepest existing ancestor of p and keeps the rest.
 func resolveSymlinkedPath(p string) (string, error) {
 	cur := filepath.Clean(p)
 	rest := ""
@@ -89,16 +74,7 @@ func resolveSymlinkedPath(p string) (string, error) {
 	}
 }
 
-// isPlainFileName reports whether name is usable as a single path component:
-// non-empty, not "." or "..", no path separator and not absolute. Names
-// reported by a remote peer are checked with this before they are joined to a
-// local destination directory or to a remote source directory.
+// isPlainFileName reports whether name is a single local path component.
 func isPlainFileName(name string) bool {
-	if name == "" || name == "." || name == ".." {
-		return false
-	}
-	if filepath.IsAbs(name) || strings.ContainsRune(name, '/') || strings.ContainsRune(name, os.PathSeparator) {
-		return false
-	}
-	return name == filepath.Base(name)
+	return name != "." && filepath.IsLocal(name) && filepath.Base(name) == name
 }
