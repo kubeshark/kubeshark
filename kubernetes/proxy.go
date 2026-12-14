@@ -31,15 +31,13 @@ func StartProxy(kubernetesProvider *Provider, proxyHost string, srcPort uint16, 
 		Int("src-port", int(srcPort)).
 		Msg("Starting proxy...")
 
-	filter := newProxyFilter(proxyHost)
+	proxiedPath := getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName)
+	filter := newProxyFilter(proxyHost, proxiedPath)
 
 	proxyHandler, err := proxy.NewProxyHandler(k8sProxyApiPrefix, filter, &kubernetesProvider.clientConfig, time.Second*2, false)
 	if err != nil {
 		return nil, err
 	}
-	mux := http.NewServeMux()
-	mux.Handle(k8sProxyApiPrefix, getRerouteHttpHandlerSelfAPI(proxyHandler, selfNamespace, selfServiceName))
-	mux.Handle("/static/", getRerouteHttpHandlerSelfStatic(proxyHandler, selfNamespace, selfServiceName))
 
 	l, err := net.Listen("tcp", fmt.Sprintf("%s:%d", proxyHost, int(srcPort)))
 	if err != nil {
@@ -47,7 +45,7 @@ func StartProxy(kubernetesProvider *Provider, proxyHost string, srcPort uint16, 
 	}
 
 	server := &http.Server{
-		Handler: mux,
+		Handler: getRerouteHttpHandlerSelfAPI(proxyHandler, proxiedPath),
 	}
 
 	go func() {
@@ -73,9 +71,9 @@ func GetHubUrl() string {
 }
 
 // Only loopback names, IP literals and the bind host are accepted, so a DNS-rebound name cannot reach the proxy.
-func newProxyFilter(proxyHost string) *proxy.FilterServer {
+func newProxyFilter(proxyHost string, proxiedPath string) *proxy.FilterServer {
 	return &proxy.FilterServer{
-		AcceptPaths: proxy.MakeRegexpArrayOrDie(proxy.DefaultPathAcceptRE),
+		AcceptPaths: []*regexp.Regexp{regexp.MustCompile("^" + regexp.QuoteMeta(proxiedPath) + "(/|$)")},
 		RejectPaths: proxy.MakeRegexpArrayOrDie(proxy.DefaultPathRejectRE),
 		AcceptHosts: []*regexp.Regexp{
 			regexp.MustCompile(`^localhost$`),
@@ -92,7 +90,16 @@ func isSameOrigin(origin string, host string) bool {
 	return err == nil && strings.EqualFold(u.Host, host)
 }
 
-func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, selfNamespace string, selfServiceName string) http.Handler {
+func hasDotSegment(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, proxiedPath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" {
 			if !isSameOrigin(origin, r.Host) {
@@ -111,19 +118,18 @@ func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, selfNamespace strin
 			return
 		}
 
-		proxiedPath := getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName)
-
-		//avoid redirecting several times
-		if !strings.Contains(r.URL.Path, proxiedPath) {
-			r.URL.Path = fmt.Sprintf("%s%s", getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName), r.URL.Path)
+		if hasDotSegment(r.URL.Path) {
+			http.Error(w, "dot segments are not allowed in the path", http.StatusBadRequest)
+			return
 		}
-		proxyHandler.ServeHTTP(w, r)
-	})
-}
 
-func getRerouteHttpHandlerSelfStatic(proxyHandler http.Handler, selfNamespace string, selfServiceName string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.URL.Path = strings.Replace(r.URL.Path, "/static/", fmt.Sprintf("%s/static/", getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName)), 1)
+		// Links and redirects rewritten by the API server already carry the service proxy path.
+		if r.URL.Path != proxiedPath && !strings.HasPrefix(r.URL.Path, proxiedPath+"/") {
+			r.URL.Path = proxiedPath + r.URL.Path
+			if r.URL.RawPath != "" {
+				r.URL.RawPath = proxiedPath + r.URL.RawPath
+			}
+		}
 		proxyHandler.ServeHTTP(w, r)
 	})
 }
