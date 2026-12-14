@@ -85,6 +85,12 @@ func newProxyFilter(proxyHost string, proxiedPath string) *proxy.FilterServer {
 	}
 }
 
+// Identity providers deliver their response as a form POST from their own origin.
+var identityProviderCallbackPaths = map[string]bool{
+	"/saml/acs":     true,
+	"/dex/callback": true,
+}
+
 func isSameOrigin(origin string, host string) bool {
 	u, err := url.Parse(origin)
 	return err == nil && strings.EqualFold(u.Host, host)
@@ -102,15 +108,16 @@ func hasDotSegment(path string) bool {
 func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, proxiedPath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" {
-			if !isSameOrigin(origin, r.Host) {
+			if isSameOrigin(origin, r.Host) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Add("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, x-session-token")
+				w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE")
+			} else if r.Method != http.MethodPost || !identityProviderCallbackPaths[r.URL.Path] {
 				http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
 				return
 			}
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Add("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, x-session-token")
-			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE")
 		}
 
 		if r.Method == "OPTIONS" {

@@ -39,6 +39,47 @@ func TestRerouteSelfAPIRejectsForeignOrigin(t *testing.T) {
 	}
 }
 
+func TestRerouteSelfAPIAcceptsIdentityProviderFormPost(t *testing.T) {
+	tests := []struct {
+		name      string
+		method    string
+		path      string
+		origin    string
+		forwarded bool
+	}{
+		{name: "saml acs", method: http.MethodPost, path: "/saml/acs", origin: "https://idp.example", forwarded: true},
+		{name: "saml acs opaque origin", method: http.MethodPost, path: "/saml/acs", origin: "null", forwarded: true},
+		{name: "dex callback", method: http.MethodPost, path: "/dex/callback", origin: "https://idp.example", forwarded: true},
+		{name: "saml acs read", method: http.MethodGet, path: "/saml/acs", origin: "https://idp.example", forwarded: false},
+		{name: "saml acs preflight", method: http.MethodOptions, path: "/saml/acs", origin: "https://idp.example", forwarded: false},
+		{name: "below saml acs", method: http.MethodPost, path: "/saml/acs/x", origin: "https://idp.example", forwarded: false},
+		{name: "hub api", method: http.MethodPost, path: "/api/mcp", origin: "https://idp.example", forwarded: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreamCalled := false
+			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamCalled = true
+				w.WriteHeader(http.StatusOK)
+			})
+
+			req := httptest.NewRequest(tc.method, "http://127.0.0.1:8899"+tc.path, nil)
+			req.Header.Set("Origin", tc.origin)
+			rec := httptest.NewRecorder()
+
+			getRerouteHttpHandlerSelfAPI(upstream, testProxiedPath).ServeHTTP(rec, req)
+
+			if upstreamCalled != tc.forwarded {
+				t.Fatalf("%s %s from %q: forwarded = %v, want %v (status %d)", tc.method, tc.path, tc.origin, upstreamCalled, tc.forwarded, rec.Code)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("a foreign origin was allowed to read the response: Access-Control-Allow-Origin = %q", got)
+			}
+		})
+	}
+}
+
 func TestRerouteSelfAPIAllowsSameOrigin(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
