@@ -17,7 +17,7 @@ tests:
           pattern: "Sensitive-data redaction is enabled \\(real-time: false, snapshot: true\\)"
       - matchRegex:
           path: raw
-          pattern: Flow pcaps are not redacted
+          pattern: Connection and flow pcaps are not redacted
       - matchRegex:
           path: raw
           pattern: raw and TLS-decrypted pcap files, their downloads and snapshot bundles are not redacted
@@ -29,7 +29,7 @@ tests:
     asserts:
       - matchRegex:
           path: raw
-          pattern: Flow pcaps are not redacted
+          pattern: Connection and flow pcaps are not redacted
       - notMatchRegex:
           path: raw
           pattern: Raw capture is enabled

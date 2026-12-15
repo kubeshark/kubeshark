@@ -52,7 +52,8 @@ Notices:
 {{- end }}
 {{- if or .Values.tap.redaction.realtime.enabled .Values.tap.redaction.snapshot.enabled }}
 - Sensitive-data redaction is enabled (real-time: {{ .Values.tap.redaction.realtime.enabled }}, snapshot: {{ .Values.tap.redaction.snapshot.enabled }}).
-- Redaction applies to dissected records only. Flow pcaps are not redacted.
+- Redaction applies to dissected records only. Connection and flow pcaps are not redacted.
+- See https://docs.kubeshark.com/en/redaction
 {{- if .Values.tap.capture.raw.enabled }}
 - Raw capture is enabled (tap.capture.raw.enabled=true): raw and TLS-decrypted pcap files, their downloads and snapshot bundles are not redacted.
 {{- end }}
