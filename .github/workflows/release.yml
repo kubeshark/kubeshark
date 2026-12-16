@@ -14,14 +14,16 @@ jobs:
   release:
     name: Build and publish a new release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.version.outputs.tag }}
     steps:
       - name: Check out the repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
 
@@ -37,6 +39,20 @@ jobs:
 
       - name: Build
         run: make build-all VER='${{ steps.version.outputs.tag }}' BUILD_TIMESTAMP='${{ steps.version.outputs.build_timestamp }}'
+
+      - name: Keep the built binaries for attestation
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries
+          path: |
+            bin/kubeshark_linux_amd64
+            bin/kubeshark_linux_arm64
+            bin/kubeshark_darwin_amd64
+            bin/kubeshark_darwin_arm64
+            bin/kubeshark.exe
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Log the version into a .txt file
         shell: bash
@@ -75,3 +91,28 @@ jobs:
     uses: ./.github/workflows/mcp-publish.yml
     with:
       release_tag: ${{ needs.release.outputs.version }}
+
+  # OIDC stays out of the release job so the build and third-party actions there cannot mint tokens.
+  attest:
+    name: Attest the release binaries
+    needs: [release]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-binaries
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            kubeshark_linux_amd64
+            kubeshark_linux_arm64
+            kubeshark_darwin_amd64
+            kubeshark_darwin_arm64
+            kubeshark.exe
