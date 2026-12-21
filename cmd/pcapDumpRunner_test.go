@@ -121,8 +121,11 @@ func TestSecureDestPath_RejectsSymlinkEscape(t *testing.T) {
 	if err := os.Symlink(victim, filepath.Join(base, "linkfile.pcap")); err != nil {
 		t.Fatalf("Failed to create file symlink: %v", err)
 	}
+	if err := os.Symlink(filepath.Join(outside, "missing.pcap"), filepath.Join(base, "dangling.pcap")); err != nil {
+		t.Fatalf("Failed to create dangling symlink: %v", err)
+	}
 
-	for _, dest := range []string{"linkdir/escaped.pcap", "linkfile.pcap"} {
+	for _, dest := range []string{"linkdir/escaped.pcap", "linkfile.pcap", "dangling.pcap"} {
 		if _, err := secureDestPath(base, dest); err == nil {
 			t.Errorf("Expected %q to be rejected", dest)
 		}
@@ -171,30 +174,5 @@ func TestMergePCAPs_RefusesExistingOrSymlinkedOutput(t *testing.T) {
 	}
 	if _, err := os.Lstat(target); !os.IsNotExist(err) {
 		t.Error("Merge followed the symlink and created its target")
-	}
-}
-
-func TestCreateNoFollow_RefusesSymlinkedDest(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("O_NOFOLLOW is not available on Windows")
-	}
-
-	base := t.TempDir()
-	outside := t.TempDir()
-	victim := filepath.Join(outside, "victim.pcap")
-	if err := os.WriteFile(victim, []byte("original"), 0o600); err != nil {
-		t.Fatalf("Failed to seed victim file: %v", err)
-	}
-	link := filepath.Join(base, "link.pcap")
-	if err := os.Symlink(victim, link); err != nil {
-		t.Fatalf("Failed to create symlink: %v", err)
-	}
-
-	if f, err := createNoFollow(link); err == nil {
-		f.Close()
-		t.Fatal("Expected createNoFollow to refuse a symlinked destination")
-	}
-	if content, err := os.ReadFile(victim); err != nil || string(content) != "original" {
-		t.Errorf("Victim file was modified: %q, err %v", content, err)
 	}
 }

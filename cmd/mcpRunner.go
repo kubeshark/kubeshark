@@ -5,18 +5,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/kubeshark/kubeshark/config"
 	"github.com/kubeshark/kubeshark/config/configStructs"
@@ -162,7 +165,7 @@ type mcpServer struct {
 	cachedAt           time.Time       // When the cache was populated
 	hubMCPMu           sync.Mutex
 	tokenSource        func() string // hub SA token source; proxy mode auto-renews, URL mode is the static --token. nil → License-Key
-	downloadDir        string        // base dir download_file is confined to (CWE-22); empty → CWD at call time
+	downloadDir        string        // directory download_file writes into; empty resolves through mcpDownloadDir
 }
 
 const hubMCPCacheTTL = 5 * time.Minute
@@ -209,7 +212,6 @@ func runMCPWithConfig(setFlags []string, directURL string, allowDestructive bool
 		directURL:        directURL,
 		urlMode:          urlMode,
 		allowDestructive: allowDestructive,
-		downloadDir:      mcpDownloadDir(),
 	}
 
 	// If URL mode, validate the URL is accessible on startup
@@ -464,7 +466,7 @@ func (s *mcpServer) handleInitialize(req *jsonRPCRequest) {
 Downloading files (e.g., PCAP exports):
 When a tool like export_snapshot_pcap returns a relative file path, you MUST use the file tools to retrieve the file:
 - get_file_url: Resolves the relative path to a full download URL you can share with the user.
-- download_file: Downloads the file to the local filesystem so it can be opened or analyzed.
+- download_file: Saves the PCAP into the local Kubeshark downloads directory and returns its path.
 Typical workflow: call export_snapshot_pcap → receive a relative path → call download_file with that path → share the local file path with the user.`
 
 	if s.urlMode {
@@ -561,17 +563,17 @@ func (s *mcpServer) handleListTools(req *jsonRPCRequest) {
 	})
 	tools = append(tools, mcpTool{
 		Name:        "download_file",
-		Description: "When a tool (e.g., export_snapshot_pcap) returns a relative file path, use this tool to download the file to the local filesystem. This is the preferred way to retrieve PCAP exports and other files from Kubeshark.",
+		Description: "When export_snapshot_pcap returns a download path, use this tool to save the PCAP into the local Kubeshark downloads directory (~/.kubeshark/downloads, or KUBESHARK_MCP_DOWNLOAD_DIR). Returns the local file path. This is the preferred way to retrieve PCAP exports from Kubeshark.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
 				"path": {
 					"type": "string",
-					"description": "The relative file path returned by a Hub tool (e.g., '/snapshots/abc/data.pcap')"
+					"description": "The download path returned by a Hub tool (e.g., '/mcp/snapshots/abc/pcap')"
 				},
 				"dest": {
 					"type": "string",
-					"description": "Local destination file path. If not provided, uses the filename from the path in the current directory."
+					"description": "File name to save as, ending in .pcap or .pcapng. Defaults to the name the Hub suggests. Existing files are never overwritten."
 				}
 			},
 			"required": ["path"]
@@ -864,46 +866,57 @@ func (s *mcpServer) callGetFileURL(args map[string]any) (string, bool) {
 	return fullURL, false
 }
 
+const (
+	mcpDownloadDirEnv = "KUBESHARK_MCP_DOWNLOAD_DIR"
+	hubPathSegment    = `[A-Za-z0-9_-][A-Za-z0-9._-]*`
+)
+
+var (
+	hubPCAPPath      = regexp.MustCompile(`^/mcp/(?:snapshots/(` + hubPathSegment + `)(?:/dissections/(` + hubPathSegment + `)/entries/(` + hubPathSegment + `))?|entries/(` + hubPathSegment + `)/(` + hubPathSegment + `))/pcap$`)
+	hubPCAPQueryKeys = map[string]bool{"nodes": true, "bpf_filter": true, "start_time": true, "end_time": true, "filename": true}
+)
+
 func (s *mcpServer) callDownloadFile(args map[string]any) (string, bool) {
 	filePath, _ := args["path"].(string)
 	if filePath == "" {
 		return "Error: 'path' parameter is required", true
 	}
+	urlPath, query, defaultName, err := parseHubPCAPPath(filePath)
+	if err != nil {
+		return fmt.Sprintf("Error: %v", err), true
+	}
+
+	name, _ := args["dest"].(string)
+	if name == "" {
+		name = query.Get("filename")
+	}
+	if name == "" {
+		name = defaultName
+	}
+	if !isDownloadFileName(name) {
+		return fmt.Sprintf("Error: %q is not a plain file name ending in .pcap or .pcapng", name), true
+	}
+
+	dir := s.downloadDir
+	if dir == "" {
+		if dir, err = mcpDownloadDir(); err != nil {
+			return fmt.Sprintf("Error: %v", err), true
+		}
+	}
+	dest := filepath.Join(dir, name)
 
 	baseURL, err := s.getBaseURL()
 	if err != nil {
 		return fmt.Sprintf("Error: %v", err), true
 	}
-
-	// Ensure path starts with / and reject "../" traversal so a caller can't
-	// climb outside the Hub API namespace (CWE-22).
-	if !strings.HasPrefix(filePath, "/") {
-		filePath = "/" + filePath
-	}
-	if hasDotDotSegment(filePath) {
-		return "Error: 'path' must not contain '..' segments", true
+	fullURL := strings.TrimSuffix(baseURL, "/") + urlPath
+	if len(query) > 0 {
+		fullURL += "?" + query.Encode()
 	}
 
-	fullURL := strings.TrimSuffix(baseURL, "/") + filePath
-
-	// Resolve the destination, confined to the working directory so a
-	// caller-supplied 'dest' cannot traverse ("../") or use an absolute path to
-	// write outside it (CWE-22 — arbitrary file write via an induced agent).
-	destArg, _ := args["dest"].(string)
-	baseDir := s.downloadDir
-	if baseDir == "" {
-		baseDir = mcpDownloadDir()
-	}
-	dest, err := secureDownloadDest(baseDir, destArg, filePath)
-	if err != nil {
-		return fmt.Sprintf("Error: %v", err), true
-	}
-
-	// Use a dedicated HTTP client for file downloads.
-	// The default s.httpClient has a 30s total timeout which would fail for large files (up to 10GB).
-	// This client sets only connection-level timeouts and lets the body stream without a deadline.
+	// Connection-level timeouts only: s.httpClient's 30s total timeout would cut off large PCAPs.
 	downloadClient := &http.Client{
-		CheckRedirect: utils.CheckHubRedirect,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: utils.HubAuthTransportWithTokenSource(s.tokenSource, config.Config.License, &http.Transport{
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
@@ -916,28 +929,17 @@ func (s *mcpServer) callDownloadFile(args map[string]any) (string, bool) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// Catch auth-required (401 / unfollowed SSO redirect) before treating the
-	// body as a file, so we don't write an HTML login page to disk.
 	if utils.IsAuthRequired(resp) {
 		return s.hubAuthErrorMessage(), true
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Sprintf("Error downloading file: HTTP %d", resp.StatusCode), true
 	}
 
-	// Write to destination (parent dir is within the confined base).
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return fmt.Sprintf("Error creating directory for %s: %v", dest, err), true
+	written, err := writeNewFile(dir, name, resp.Body)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Sprintf("Error: %s already exists; pass a different 'dest' file name", dest), true
 	}
-	// Refuse to follow a symlink at the final component, so a symlink planted
-	// between the check above and this write cannot redirect the bytes.
-	outFile, err := createNoFollow(dest)
-	if err != nil {
-		return fmt.Sprintf("Error creating file %s: %v", dest, err), true
-	}
-	defer func() { _ = outFile.Close() }()
-
-	written, err := io.Copy(outFile, resp.Body)
 	if err != nil {
 		return fmt.Sprintf("Error writing file %s: %v", dest, err), true
 	}
@@ -951,80 +953,175 @@ func (s *mcpServer) callDownloadFile(args map[string]any) (string, bool) {
 	return string(resultBytes), false
 }
 
-// hasDotDotSegment reports whether p contains a ".." path segment. Used to
-// reject traversal in the caller-supplied Hub 'path' (CWE-22).
-func hasDotDotSegment(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
-		if seg == ".." {
-			return true
+// parseHubPCAPPath accepts only the Hub's PCAP download routes and returns the route, its query and a default file name.
+func parseHubPCAPPath(raw string) (string, url.Values, string, error) {
+	if !strings.HasPrefix(raw, "/") {
+		raw = "/" + raw
+	}
+	urlPath, rawQuery, _ := strings.Cut(raw, "?")
+	match := hubPCAPPath.FindStringSubmatch(urlPath)
+	if match == nil {
+		return "", nil, "", fmt.Errorf("'path' must be a Hub PCAP download path such as /mcp/snapshots/<id>/pcap, got %q", raw)
+	}
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return "", nil, "", fmt.Errorf("invalid query in 'path': %w", err)
+	}
+	for key := range query {
+		if !hubPCAPQueryKeys[key] {
+			return "", nil, "", fmt.Errorf("unsupported query parameter %q in 'path'", key)
 		}
 	}
-	return false
+	var ids []string
+	for _, id := range match[1:] {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return urlPath, query, strings.Join(ids, "-") + ".pcap", nil
 }
 
-// mcpDownloadDir is the base directory download_file is confined to. It
-// defaults to the current working directory (the dir the operator launched
-// 'kubeshark mcp' from) and can be relocated via KUBESHARK_MCP_DOWNLOAD_DIR so
-// an operator can widen or move the sandbox intentionally.
-func mcpDownloadDir() string {
-	if d := os.Getenv("KUBESHARK_MCP_DOWNLOAD_DIR"); d != "" {
-		return d
-	}
-	if wd, err := os.Getwd(); err == nil {
-		return wd
-	}
-	return "."
+// isDownloadFileName reports whether name is a plain, non-hidden .pcap or .pcapng file name.
+func isDownloadFileName(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	return isPlainFileName(name) && !strings.HasPrefix(name, ".") && (ext == ".pcap" || ext == ".pcapng")
 }
 
-// secureDownloadDest confines dest to baseDir, defaulting to the base name of the Hub file path.
-func secureDownloadDest(baseDir, dest, filePath string) (string, error) {
-	if dest == "" {
-		dest = path.Base(filePath)
+// mcpDownloadDir is ~/.kubeshark/downloads, or KUBESHARK_MCP_DOWNLOAD_DIR when that holds none of the home, SSH, kube or Kubeshark directories.
+func mcpDownloadDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve the home directory for downloads: %w", err)
 	}
-	return secureDestPath(baseDir, dest)
+	dotDir := filepath.Join(home, "."+misc.Program)
+	dir := os.Getenv(mcpDownloadDirEnv)
+	if dir == "" {
+		return filepath.Join(dotDir, "downloads"), nil
+	}
+	if dir, err = filepath.Abs(dir); err != nil {
+		return "", fmt.Errorf("cannot resolve %s: %w", mcpDownloadDirEnv, err)
+	}
+	resolvedDir, err := resolveSymlinkedPath(dir)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve %s: %w", mcpDownloadDirEnv, err)
+	}
+	for _, protected := range []string{home, filepath.Join(home, ".ssh"), filepath.Join(home, ".kube"), dotDir} {
+		if resolved, err := resolveSymlinkedPath(protected); err == nil {
+			protected = resolved
+		}
+		if pathContained(resolvedDir, protected) {
+			return "", fmt.Errorf("%s=%s contains %s; point it at a directory used only for downloads", mcpDownloadDirEnv, dir, protected)
+		}
+	}
+	return dir, nil
 }
 
-func (s *mcpServer) callStartKubeshark(args map[string]any) (string, bool) {
-	// Build the kubeshark tap command
+// writeNewFile creates name in dir and fills it from r, never replacing an existing file or following a symlink out of dir.
+func writeNewFile(dir, name string, r io.Reader) (int64, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	written, err := io.Copy(f, r)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = root.Remove(name)
+	}
+	return written, err
+}
+
+// pinnedConfigArgs makes a child kubeshark use this server's config file and kubeconfig instead of a kubeshark.yaml in the working directory.
+func pinnedConfigArgs() []string {
+	pinned := []string{"--" + config.ConfigPathFlag, config.ConfigFilePath}
+	if kubeconfig := config.Config.Kube.ConfigPathStr; kubeconfig != "" {
+		pinned = append(pinned, "--"+config.SetCommandName, "kube.configPath="+kubeconfig)
+	}
+	return pinned
+}
+
+func checkNamespace(ns string) error {
+	if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+		return fmt.Errorf("invalid namespace %q: %s", ns, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// kubesharkCommand runs this executable rather than whichever kubeshark comes first on PATH.
+func kubesharkCommand(args []string) (*exec.Cmd, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("cannot locate the kubeshark executable: %w", err)
+	}
+	return exec.Command(self, args...), nil
+}
+
+// startKubesharkArgs builds the 'kubeshark tap' arguments for start_kubeshark and returns the release namespace they target.
+func startKubesharkArgs(args map[string]any, setFlags []string) ([]string, string, error) {
 	cmdArgs := []string{"tap"}
-
-	// Capture the caller-supplied pod regex. It is appended LAST, after a "--"
-	// end-of-options separator (see below), so a value beginning with "-"
-	// (e.g. "--set=tap.docker.registry=...") can never be parsed as a flag by
-	// the 'tap' cobra command. See CWE-88 (argument injection).
-	podRegex, _ := args["pod_regex"].(string)
-
-	// Add namespaces if provided
 	if v, ok := args["namespaces"].(string); ok && v != "" {
-		namespaces := strings.SplitSeq(v, ",")
-		for ns := range namespaces {
-			ns = strings.TrimSpace(ns)
-			if ns != "" {
-				cmdArgs = append(cmdArgs, "-n", ns)
+		for ns := range strings.SplitSeq(v, ",") {
+			if ns = strings.TrimSpace(ns); ns == "" {
+				continue
 			}
+			if err := checkNamespace(ns); err != nil {
+				return nil, "", err
+			}
+			cmdArgs = append(cmdArgs, "-n", ns)
 		}
 	}
 
-	// Get release namespace
 	releaseNamespace := config.Config.Tap.Release.Namespace
 	if v, ok := args["release_namespace"].(string); ok && v != "" {
+		if err := checkNamespace(v); err != nil {
+			return nil, "", err
+		}
 		releaseNamespace = v
 		cmdArgs = append(cmdArgs, "-s", v)
 	}
 
-	// Add any custom --set flags from MCP config
-	for _, setFlag := range s.setFlags {
+	for _, setFlag := range setFlags {
 		cmdArgs = append(cmdArgs, "--set", setFlag)
 	}
-
-	// Execute the command in headless mode (no browser popup)
 	cmdArgs = append(cmdArgs, "--set", "headless=true")
+	cmdArgs = append(cmdArgs, pinnedConfigArgs()...)
 
-	// Append the pod regex as a positional argument, guarded by "--" so it is
-	// always treated as the [POD REGEX] operand and never as a flag (CWE-88).
-	// This must come after every flag above.
-	if podRegex != "" {
+	// After "--" a pod regex starting with "-" stays an operand instead of becoming a flag.
+	if podRegex, _ := args["pod_regex"].(string); podRegex != "" {
 		cmdArgs = append(cmdArgs, "--", podRegex)
+	}
+	return cmdArgs, releaseNamespace, nil
+}
+
+func stopKubesharkArgs(args map[string]any) ([]string, error) {
+	cmdArgs := []string{"clean"}
+	if v, ok := args["release_namespace"].(string); ok && v != "" {
+		if err := checkNamespace(v); err != nil {
+			return nil, err
+		}
+		cmdArgs = append(cmdArgs, "-s", v)
+	}
+	return append(cmdArgs, pinnedConfigArgs()...), nil
+}
+
+func (s *mcpServer) callStartKubeshark(args map[string]any) (string, bool) {
+	cmdArgs, releaseNamespace, err := startKubesharkArgs(args, s.setFlags)
+	if err != nil {
+		return fmt.Sprintf("Error: %v", err), true
+	}
+	cmd, err := kubesharkCommand(cmdArgs)
+	if err != nil {
+		return fmt.Sprintf("Failed to start Kubeshark: %v", err), true
 	}
 
 	// Log progress to stderr (MCP clients can see this in their logs)
@@ -1032,10 +1129,9 @@ func (s *mcpServer) callStartKubeshark(args map[string]any) (string, bool) {
 		_, _ = fmt.Fprintf(os.Stderr, "[kubeshark-mcp] %s\n", msg)
 	}
 
-	logProgress(fmt.Sprintf("Starting Kubeshark: %s %s", misc.Program, strings.Join(cmdArgs, " ")))
+	logProgress(fmt.Sprintf("Starting Kubeshark: %s %s", cmd.Path, strings.Join(cmdArgs, " ")))
 
 	// Start the command in the background (kubeshark tap runs continuously)
-	cmd := exec.Command(misc.Program, cmdArgs...)
 	if err := cmd.Start(); err != nil {
 		return fmt.Sprintf("Failed to start Kubeshark: %v", err), true
 	}
@@ -1081,7 +1177,7 @@ func (s *mcpServer) callStartKubeshark(args map[string]any) (string, bool) {
 
 	if !ready {
 		logProgress("Timeout waiting for pods to be ready")
-		return fmt.Sprintf("Kubeshark started but pods are not ready yet. Command: %s %s\nCheck status with check_kubeshark_status tool.", misc.Program, strings.Join(cmdArgs, " ")), false
+		return fmt.Sprintf("Kubeshark started but pods are not ready yet. Command: %s %s\nCheck status with check_kubeshark_status tool.", cmd.Path, strings.Join(cmdArgs, " ")), false
 	}
 
 	// Reset backend connection state so next API call will re-establish connection
@@ -1092,19 +1188,18 @@ func (s *mcpServer) callStartKubeshark(args map[string]any) (string, bool) {
 	// Invalidate cached tools/prompts so they're fetched from the new Hub
 	s.invalidateHubMCPCache()
 
-	return fmt.Sprintf("Kubeshark started successfully and is ready.\nCommand: %s %s", misc.Program, strings.Join(cmdArgs, " ")), false
+	return fmt.Sprintf("Kubeshark started successfully and is ready.\nCommand: %s %s", cmd.Path, strings.Join(cmdArgs, " ")), false
 }
 
 func (s *mcpServer) callStopKubeshark(args map[string]any) (string, bool) {
-	// Build the kubeshark clean command
-	cmdArgs := []string{"clean"}
-
-	// Add release namespace if provided
-	if v, ok := args["release_namespace"].(string); ok && v != "" {
-		cmdArgs = append(cmdArgs, "-s", v)
+	cmdArgs, err := stopKubesharkArgs(args)
+	if err != nil {
+		return fmt.Sprintf("Error: %v", err), true
 	}
-
-	cmd := exec.Command(misc.Program, cmdArgs...)
+	cmd, err := kubesharkCommand(cmdArgs)
+	if err != nil {
+		return fmt.Sprintf("Failed to stop Kubeshark: %v", err), true
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Sprintf("Failed to stop Kubeshark: %v\nOutput: %s", err, string(output)), true
@@ -1118,7 +1213,7 @@ func (s *mcpServer) callStopKubeshark(args map[string]any) (string, bool) {
 	// Invalidate cached tools/prompts
 	s.invalidateHubMCPCache()
 
-	return fmt.Sprintf("Kubeshark stopped successfully.\nCommand: %s %s\nOutput: %s", misc.Program, strings.Join(cmdArgs, " "), string(output)), false
+	return fmt.Sprintf("Kubeshark stopped successfully.\nCommand: %s %s\nOutput: %s", cmd.Path, strings.Join(cmdArgs, " "), string(output)), false
 }
 
 func (s *mcpServer) callCheckKubesharkStatus(args map[string]any) (string, bool) {
