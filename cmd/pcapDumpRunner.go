@@ -192,6 +192,9 @@ func copyFileFromPod(ctx context.Context, clientset *kubernetes.Clientset, confi
 	})
 }
 
+// mergePCAPs writes the packets of all input files into outputFile. It returns an
+// error if any input could not be fully merged, so that the caller does not delete
+// the source files of a merge that dropped packets.
 func mergePCAPs(outputFile string, inputFiles []string) error {
 	f, err := os.OpenFile(outputFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
@@ -200,7 +203,6 @@ func mergePCAPs(outputFile string, inputFiles []string) error {
 	defer f.Close()
 
 	bufWriter := bufio.NewWriterSize(f, 4*1024*1024)
-	defer bufWriter.Flush()
 
 	// Create the PCAP writer
 	writer := pcapgo.NewWriter(bufWriter)
@@ -264,9 +266,14 @@ func mergePCAPs(outputFile string, inputFiles []string) error {
 		file.Close()
 	}
 
-	log.Debug().Err(errors.Join(mergingErrs...))
+	if err := bufWriter.Flush(); err != nil {
+		mergingErrs = append(mergingErrs, fmt.Errorf("failed to flush output file: %w", err))
+	}
+	if err := f.Close(); err != nil {
+		mergingErrs = append(mergingErrs, fmt.Errorf("failed to close output file: %w", err))
+	}
 
-	return nil
+	return errors.Join(mergingErrs...)
 }
 
 func copyPcapFiles(clientset *kubernetes.Clientset, config *rest.Config, destDir string, cutoffTime *time.Time) error {
