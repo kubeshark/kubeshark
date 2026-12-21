@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -23,6 +24,9 @@ const (
 // ErrHubAuthRequired indicates the Hub rejected the request because auth is
 // enabled but no valid credential was presented (missing/expired license).
 var ErrHubAuthRequired = errors.New("hub requires authentication: set a valid license (config 'license') or credentials")
+
+// ErrRedirectOutsideHub is returned when a redirect leaves the Hub origin.
+var ErrRedirectOutsideHub = errors.New("refusing redirect outside the Hub origin")
 
 // hubAuthRoundTripper attaches the CLI's Hub credential to every request so any
 // client built with it authenticates to a gated Hub. It prefers a scoped
@@ -72,19 +76,42 @@ func staticToken(saToken string) func() string {
 	return func() string { return saToken }
 }
 
-// StopOnSSORedirect is an *http.Client CheckRedirect that does NOT follow
-// SSO-style auth redirects (302 Found / 303 See Other) — it returns the
-// redirect response so callers can detect auth-required via IsAuthRequired
-// instead of silently following it to an HTML login page (and, for downloads,
-// writing that page to disk). Other redirects (301/307/308) are still followed.
-func StopOnSSORedirect(req *http.Request, _ []*http.Request) error {
+// CheckHubRedirect returns SSO responses and rejects redirects outside the Hub origin.
+func CheckHubRedirect(req *http.Request, via []*http.Request) error {
 	if req.Response != nil {
 		switch req.Response.StatusCode {
 		case http.StatusFound, http.StatusSeeOther:
 			return http.ErrUseLastResponse
 		}
 	}
+	if len(via) == 0 || !allowedRedirect(via[len(via)-1].URL, req.URL) {
+		return ErrRedirectOutsideHub
+	}
 	return nil
+}
+
+func allowedRedirect(from, to *url.URL) bool {
+	if !strings.EqualFold(from.Hostname(), to.Hostname()) {
+		return false
+	}
+	if strings.EqualFold(from.Scheme, to.Scheme) {
+		return originPort(from) == originPort(to)
+	}
+	return strings.EqualFold(from.Scheme, "http") && strings.EqualFold(to.Scheme, "https") &&
+		originPort(from) == "80" && originPort(to) == "443"
+}
+
+func originPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
 }
 
 // NewHubHTTPClient returns an *http.Client that authenticates to the Hub with
@@ -92,7 +119,7 @@ func StopOnSSORedirect(req *http.Request, _ []*http.Request) error {
 func NewHubHTTPClient(timeout time.Duration, licenseKey string) *http.Client {
 	return &http.Client{
 		Timeout:       timeout,
-		CheckRedirect: StopOnSSORedirect,
+		CheckRedirect: CheckHubRedirect,
 		Transport:     &hubAuthRoundTripper{licenseKey: licenseKey},
 	}
 }
@@ -103,7 +130,7 @@ func NewHubHTTPClient(timeout time.Duration, licenseKey string) *http.Client {
 func NewHubHTTPClientWithToken(timeout time.Duration, saToken, licenseKey string) *http.Client {
 	return &http.Client{
 		Timeout:       timeout,
-		CheckRedirect: StopOnSSORedirect,
+		CheckRedirect: CheckHubRedirect,
 		Transport:     &hubAuthRoundTripper{saTokenFunc: staticToken(saToken), licenseKey: licenseKey},
 	}
 }
@@ -115,7 +142,7 @@ func NewHubHTTPClientWithToken(timeout time.Duration, saToken, licenseKey string
 func NewHubHTTPClientWithTokenSource(timeout time.Duration, saTokenFunc func() string, licenseKey string) *http.Client {
 	return &http.Client{
 		Timeout:       timeout,
-		CheckRedirect: StopOnSSORedirect,
+		CheckRedirect: CheckHubRedirect,
 		Transport:     &hubAuthRoundTripper{saTokenFunc: saTokenFunc, licenseKey: licenseKey},
 	}
 }
@@ -141,7 +168,7 @@ func HubAuthTransportWithTokenSource(saTokenFunc func() string, licenseKey strin
 
 // IsAuthRequired reports whether the response indicates the Hub demanded
 // authentication — a 401, or a 302/303 redirect to an SSO login page (the
-// hub clients are configured not to follow those; see StopOnSSORedirect).
+// hub clients are configured not to follow those; see CheckHubRedirect).
 func IsAuthRequired(resp *http.Response) bool {
 	return resp != nil && (resp.StatusCode == http.StatusUnauthorized ||
 		resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther)
@@ -155,20 +182,6 @@ func Get(url string, client *http.Client) (*http.Response, error) {
 		return nil, err
 	}
 	AddIgnoreCaptureHeader(req)
-
-	return checkError(client.Do(req))
-}
-
-// Post - When err is nil, resp always contains a non-nil resp.Body.
-// Caller should close resp.Body when done reading from it.
-func Post(url, contentType string, body io.Reader, client *http.Client, licenseKey string) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodPost, url, body)
-	if err != nil {
-		return nil, err
-	}
-	AddIgnoreCaptureHeader(req)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("License-Key", licenseKey)
 
 	return checkError(client.Do(req))
 }
