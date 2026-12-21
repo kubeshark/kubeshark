@@ -31,20 +31,13 @@ func StartProxy(kubernetesProvider *Provider, proxyHost string, srcPort uint16, 
 		Int("src-port", int(srcPort)).
 		Msg("Starting proxy...")
 
-	filter := &proxy.FilterServer{
-		AcceptPaths:   proxy.MakeRegexpArrayOrDie(proxy.DefaultPathAcceptRE),
-		RejectPaths:   proxy.MakeRegexpArrayOrDie(proxy.DefaultPathRejectRE),
-		AcceptHosts:   proxy.MakeRegexpArrayOrDie("^.*"),
-		RejectMethods: proxy.MakeRegexpArrayOrDie(proxy.DefaultMethodRejectRE),
-	}
+	proxiedPath := getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName)
+	filter := newProxyFilter(proxyHost, proxiedPath)
 
 	proxyHandler, err := proxy.NewProxyHandler(k8sProxyApiPrefix, filter, &kubernetesProvider.clientConfig, time.Second*2, false)
 	if err != nil {
 		return nil, err
 	}
-	mux := http.NewServeMux()
-	mux.Handle(k8sProxyApiPrefix, getRerouteHttpHandlerSelfAPI(proxyHandler, selfNamespace, selfServiceName))
-	mux.Handle("/static/", getRerouteHttpHandlerSelfStatic(proxyHandler, selfNamespace, selfServiceName))
 
 	l, err := net.Listen("tcp", fmt.Sprintf("%s:%d", proxyHost, int(srcPort)))
 	if err != nil {
@@ -52,7 +45,7 @@ func StartProxy(kubernetesProvider *Provider, proxyHost string, srcPort uint16, 
 	}
 
 	server := &http.Server{
-		Handler: mux,
+		Handler: getRerouteHttpHandlerSelfAPI(proxyHandler, proxiedPath),
 	}
 
 	go func() {
@@ -77,31 +70,76 @@ func GetHubUrl() string {
 	return fmt.Sprintf("%s/api", GetProxyOnPort(config.Config.Tap.Proxy.Front.Port))
 }
 
-func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, selfNamespace string, selfServiceName string) http.Handler {
+// Only loopback names, IP literals and the bind host are accepted, so a DNS-rebound name cannot reach the proxy.
+func newProxyFilter(proxyHost string, proxiedPath string) *proxy.FilterServer {
+	return &proxy.FilterServer{
+		AcceptPaths: []*regexp.Regexp{regexp.MustCompile("^" + regexp.QuoteMeta(proxiedPath) + "(/|$)")},
+		RejectPaths: proxy.MakeRegexpArrayOrDie(proxy.DefaultPathRejectRE),
+		AcceptHosts: []*regexp.Regexp{
+			regexp.MustCompile(`^localhost$`),
+			regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`),
+			regexp.MustCompile(`^\[?[0-9a-fA-F]*:[0-9a-fA-F:.]*\]?$`),
+			regexp.MustCompile("^" + regexp.QuoteMeta(proxyHost) + "$"),
+		},
+		RejectMethods: proxy.MakeRegexpArrayOrDie(proxy.DefaultMethodRejectRE),
+	}
+}
+
+// Identity providers deliver their response as a form POST from their own origin.
+var identityProviderCallbackPaths = map[string]bool{
+	"/saml/acs":     true,
+	"/dex/callback": true,
+}
+
+func isSameOrigin(origin string, host string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && strings.EqualFold(u.Host, host)
+}
+
+func hasDotSegment(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func getRerouteHttpHandlerSelfAPI(proxyHandler http.Handler, proxiedPath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, x-session-token")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if isSameOrigin(origin, r.Host) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Add("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, x-session-token")
+				w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE")
+			} else if r.Method != http.MethodPost || !identityProviderCallbackPaths[r.URL.Path] {
+				http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
+				return
+			}
+		}
 
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
-		proxiedPath := getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName)
-
-		//avoid redirecting several times
-		if !strings.Contains(r.URL.Path, proxiedPath) {
-			r.URL.Path = fmt.Sprintf("%s%s", getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName), r.URL.Path)
+		if hasDotSegment(r.URL.Path) {
+			http.Error(w, "dot segments are not allowed in the path", http.StatusBadRequest)
+			return
 		}
-		proxyHandler.ServeHTTP(w, r)
-	})
-}
 
-func getRerouteHttpHandlerSelfStatic(proxyHandler http.Handler, selfNamespace string, selfServiceName string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.URL.Path = strings.Replace(r.URL.Path, "/static/", fmt.Sprintf("%s/static/", getSelfHubProxiedHostAndPath(selfNamespace, selfServiceName)), 1)
+		// The API server replaces Host, so the Hub needs this to check a browser's Origin.
+		r.Header.Set("X-Forwarded-Host", r.Host)
+
+		// Links and redirects rewritten by the API server already carry the service proxy path.
+		if r.URL.Path != proxiedPath && !strings.HasPrefix(r.URL.Path, proxiedPath+"/") {
+			r.URL.Path = proxiedPath + r.URL.Path
+			if r.URL.RawPath != "" {
+				r.URL.RawPath = proxiedPath + r.URL.RawPath
+			}
+		}
 		proxyHandler.ServeHTTP(w, r)
 	})
 }
