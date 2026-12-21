@@ -104,13 +104,28 @@ func listFilesInPodDir(ctx context.Context, clientset *kubernetes.Clientset, con
 		return nil
 	}
 
+	filteredFiles, fileProcessingErrs := filterPcapFiles(pod.Pod.Name, files, cutoffTime)
+
+	pod.SrcDir = srcDir
+	pod.Files = filteredFiles
+
+	return errors.Join(fileProcessingErrs...)
+}
+
+// filterPcapFiles drops unusable file names and, given a cutoff, files older than it.
+func filterPcapFiles(podName string, files []string, cutoffTime *time.Time) ([]string, []error) {
 	var filteredFiles []string
 	var fileProcessingErrs []error
-	// Filter files based on cutoff time if provided
+
 	for _, file := range files {
+		if !isPlainFileName(file) {
+			fileProcessingErrs = append(fileProcessingErrs, fmt.Errorf("pod %s reported an unusable file name %q", podName, file))
+			continue
+		}
+
 		if cutoffTime != nil {
 			parts := strings.Split(file, "-")
-			if len(parts) < 2 {
+			if len(parts) < 2 || len(parts[len(parts)-1]) < 6 {
 				continue
 			}
 
@@ -125,18 +140,26 @@ func listFilesInPodDir(ctx context.Context, clientset *kubernetes.Clientset, con
 				continue
 			}
 		}
-		// Add file to filtered list
+
 		filteredFiles = append(filteredFiles, file)
 	}
 
-	pod.SrcDir = srcDir
-	pod.Files = filteredFiles
-
-	return errors.Join(fileProcessingErrs...)
+	return filteredFiles, fileProcessingErrs
 }
 
-// copyFileFromPod copies a single file from a pod to a local destination
-func copyFileFromPod(ctx context.Context, clientset *kubernetes.Clientset, config *rest.Config, pod *PodFileInfo, srcFile, destFile string) error {
+// copyFileFromPod copies a single file from a pod to destFile, which must not exist yet.
+func copyFileFromPod(ctx context.Context, clientset *kubernetes.Clientset, config *rest.Config, pod *PodFileInfo, srcFile, destFile string) (err error) {
+	outFile, err := os.OpenFile(destFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		outFile.Close()
+		if err != nil {
+			os.Remove(destFile)
+		}
+	}()
+
 	// Construct the complete path using /data, the node name, srcDir, and srcFile
 	nodeName := pod.Pod.Spec.NodeName
 	srcFilePath := filepath.Join("data", nodeName, srcDir, srcFile)
@@ -159,31 +182,18 @@ func copyFileFromPod(ctx context.Context, clientset *kubernetes.Clientset, confi
 		return fmt.Errorf("failed to initialize executor for pod %s in namespace %s: %w", pod.Pod.Name, pod.Pod.Namespace, err)
 	}
 
-	// Create the local file to write the content to
-	outFile, err := os.Create(destFile)
-	if err != nil {
-		return fmt.Errorf("failed to create destination file: %w", err)
-	}
-	defer outFile.Close()
-
 	// Capture stderr for error logging
 	var stderrBuf bytes.Buffer
 
 	// Stream the file content from the pod to the local file
-	err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+	return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 		Stdout: outFile,
 		Stderr: &stderrBuf,
 	})
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 func mergePCAPs(outputFile string, inputFiles []string) error {
-	// Create the output file
-	f, err := os.Create(outputFile)
+	f, err := os.OpenFile(outputFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
@@ -304,6 +314,10 @@ func copyPcapFiles(clientset *kubernetes.Clientset, config *rest.Config, destDir
 				ctx, cancel := context.WithTimeout(context.Background(), maxTimePerFile)
 				err := copyFileFromPod(ctx, clientset, config, pod, file, destFile)
 				cancel()
+				if errors.Is(err, os.ErrExist) {
+					log.Warn().Msgf("Skipping file %s from pod %s: %s already exists", file, pod.Pod.Name, destFile)
+					continue
+				}
 				if err != nil {
 					log.Debug().Err(err).Msgf("error copying file %s from pod %s in namespace %s", file, pod.Pod.Name, pod.Pod.Namespace)
 					continue
@@ -328,13 +342,14 @@ func copyPcapFiles(clientset *kubernetes.Clientset, config *rest.Config, destDir
 		return nil
 	}
 
-	// Generate a temporary filename for the merged file
-	tempMergedFile := copiedFiles[0] + "_temp"
-
-	// Merge PCAP files
-	err = mergePCAPs(tempMergedFile, copiedFiles)
+	clusterID, err := getClusterID(clientset)
 	if err != nil {
-		os.Remove(tempMergedFile)
+		return fmt.Errorf("failed to get cluster ID: %w", err)
+	}
+	timestamp := time.Now().Format("2006-01-02_15-04")
+	mergedFile := filepath.Join(destDir, fmt.Sprintf("%s-%s.pcap", clusterID, timestamp))
+
+	if err = mergePCAPs(mergedFile, copiedFiles); err != nil {
 		return fmt.Errorf("error merging files: %w", err)
 	}
 
@@ -345,19 +360,7 @@ func copyPcapFiles(clientset *kubernetes.Clientset, config *rest.Config, destDir
 		}
 	}
 
-	clusterID, err := getClusterID(clientset)
-	if err != nil {
-		return fmt.Errorf("failed to get cluster ID: %w", err)
-	}
-	timestamp := time.Now().Format("2006-01-02_15-04")
-	// Rename the temp file to the final name
-	finalMergedFile := filepath.Join(destDir, fmt.Sprintf("%s-%s.pcap", clusterID, timestamp))
-	err = os.Rename(tempMergedFile, finalMergedFile)
-	if err != nil {
-		return err
-	}
-
-	log.Info().Msgf("Merged file created: %s", finalMergedFile)
+	log.Info().Msgf("Merged file created: %s", mergedFile)
 	return nil
 }
 
