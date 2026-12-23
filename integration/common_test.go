@@ -46,7 +46,7 @@ func hasKubernetesCluster() bool {
 }
 
 // getKubesharkBinary returns the path to the kubeshark binary, building it if necessary.
-func getKubesharkBinary(t *testing.T) string {
+func getKubesharkBinary(t testing.TB) string {
 	t.Helper()
 
 	// Check if binary path is provided via environment
@@ -70,7 +70,7 @@ func getKubesharkBinary(t *testing.T) string {
 }
 
 // buildBinary compiles the binary and returns its path.
-func buildBinary(t *testing.T) (string, error) {
+func buildBinary(t testing.TB) (string, error) {
 	t.Helper()
 
 	// Find project root (directory containing go.mod)
