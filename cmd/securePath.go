@@ -64,6 +64,9 @@ func resolveSymlinkedPath(p string) (string, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			return "", fmt.Errorf("%s is a dangling symlink", cur)
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			// Walked up to the root without finding an existing ancestor.

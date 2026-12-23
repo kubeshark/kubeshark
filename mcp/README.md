@@ -224,6 +224,8 @@ Found 5 services connecting to postgres:5432:
 | `--list-tools` | List available tools and exit |
 | `--mcp-config` | Print Claude Desktop config JSON |
 
+`download_file` saves PCAP exports to `~/.kubeshark/downloads` and never overwrites an existing file. Set `KUBESHARK_MCP_DOWNLOAD_DIR` to use another directory; it may not be, or contain, your home directory, `~/.ssh`, `~/.kube` or `~/.kubeshark`.
+
 ## KFL (Kubeshark Filter Language)
 
 Query traffic using KFL syntax:
