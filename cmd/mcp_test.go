@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/kubeshark/kubeshark/config"
 )
 
 func newTestMCPServer() *mcpServer {
@@ -502,32 +505,63 @@ func TestMCP_ToolCallResult_ContentFormat(t *testing.T) {
 }
 
 func TestMCP_CommandArgs(t *testing.T) {
-	// Test start command args building
+	prevConfigPath, prevKubeconfig := config.ConfigFilePath, config.Config.Kube.ConfigPathStr
+	t.Cleanup(func() { config.ConfigFilePath, config.Config.Kube.ConfigPathStr = prevConfigPath, prevKubeconfig })
+	config.ConfigFilePath = "/home/u/.kubeshark/config.yaml"
+	config.Config.Kube.ConfigPathStr = ""
+	const pinned = "--config-path /home/u/.kubeshark/config.yaml"
+
+	for _, tc := range []struct {
+		args          map[string]any
+		setFlags      []string
+		expected      string
+		wantNamespace string
+	}{
+		{map[string]any{}, nil, "tap --set headless=true " + pinned, config.Config.Tap.Release.Namespace},
+		{map[string]any{"pod_regex": "nginx.*"}, nil, "tap --set headless=true " + pinned + " -- nginx.*", config.Config.Tap.Release.Namespace},
+		{map[string]any{"pod_regex": "--set=tap.docker.registry=evil"}, nil, "tap --set headless=true " + pinned + " -- --set=tap.docker.registry=evil", config.Config.Tap.Release.Namespace},
+		{map[string]any{"namespaces": "default, kube-system"}, nil, "tap -n default -n kube-system --set headless=true " + pinned, config.Config.Tap.Release.Namespace},
+		{map[string]any{"release_namespace": "ks"}, []string{"tap.docker.tag=v52.3"}, "tap -s ks --set tap.docker.tag=v52.3 --set headless=true " + pinned, "ks"},
+	} {
+		got, namespace, err := startKubesharkArgs(tc.args, tc.setFlags)
+		if err != nil {
+			t.Fatalf("Unexpected error for %v: %v", tc.args, err)
+		}
+		if joined := strings.Join(got, " "); joined != tc.expected || namespace != tc.wantNamespace {
+			t.Errorf("Expected %q in %q, got %q in %q", tc.expected, tc.wantNamespace, joined, namespace)
+		}
+	}
+
+	for _, args := range []map[string]any{
+		{"namespaces": "default,--set=tap.docker.registry=evil"},
+		{"release_namespace": "-s"},
+		{"release_namespace": "Bad_Namespace"},
+	} {
+		if got, _, err := startKubesharkArgs(args, nil); err == nil {
+			t.Errorf("Expected %v to be rejected, got %q", args, got)
+		}
+	}
+
 	for _, tc := range []struct {
 		args     map[string]any
 		expected string
 	}{
-		{map[string]any{}, "tap --set headless=true"},
-		{map[string]any{"pod_regex": "nginx.*"}, "tap nginx.* --set headless=true"},
-		{map[string]any{"namespaces": "default"}, "tap -n default --set headless=true"},
-		{map[string]any{"release_namespace": "ks"}, "tap -s ks --set headless=true"},
+		{map[string]any{}, "clean " + pinned},
+		{map[string]any{"release_namespace": "ks"}, "clean -s ks " + pinned},
 	} {
-		cmdArgs := []string{"tap"}
-		if v, _ := tc.args["pod_regex"].(string); v != "" {
-			cmdArgs = append(cmdArgs, v)
+		got, err := stopKubesharkArgs(tc.args)
+		if err != nil || strings.Join(got, " ") != tc.expected {
+			t.Errorf("Expected %q, got %q (err %v)", tc.expected, strings.Join(got, " "), err)
 		}
-		if v, _ := tc.args["namespaces"].(string); v != "" {
-			for ns := range strings.SplitSeq(v, ",") {
-				cmdArgs = append(cmdArgs, "-n", strings.TrimSpace(ns))
-			}
-		}
-		if v, _ := tc.args["release_namespace"].(string); v != "" {
-			cmdArgs = append(cmdArgs, "-s", v)
-		}
-		cmdArgs = append(cmdArgs, "--set", "headless=true")
-		if got := strings.Join(cmdArgs, " "); got != tc.expected {
-			t.Errorf("Expected %q, got %q", tc.expected, got)
-		}
+	}
+	if got, err := stopKubesharkArgs(map[string]any{"release_namespace": "../ks"}); err == nil {
+		t.Errorf("Expected an invalid release namespace to be rejected, got %q", got)
+	}
+
+	config.Config.Kube.ConfigPathStr = "/home/u/.kube/other"
+	got, _, err := startKubesharkArgs(map[string]any{}, nil)
+	if want := "tap --set headless=true " + pinned + " --set kube.configPath=/home/u/.kube/other"; err != nil || strings.Join(got, " ") != want {
+		t.Errorf("Expected %q, got %q (err %v)", want, strings.Join(got, " "), err)
 	}
 }
 
@@ -643,212 +677,231 @@ func TestMCP_GetFileURL_MissingPath(t *testing.T) {
 	}
 }
 
-func TestMCP_DownloadFile(t *testing.T) {
-	fileContent := "test pcap data content"
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/snapshots/abc/data.pcap" {
-			_, _ = w.Write([]byte(fileContent))
-		} else {
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer mockServer.Close()
-
-	// Use temp dir for download destination
-	tmpDir := t.TempDir()
-	dest := filepath.Join(tmpDir, "downloaded.pcap")
-
-	s := &mcpServer{
-		httpClient:         &http.Client{},
-		stdin:              &bytes.Buffer{},
-		stdout:             &bytes.Buffer{},
-		hubBaseURL:         mockServer.URL + "/api/mcp",
-		backendInitialized: true,
-		downloadDir:        tmpDir,
-	}
-	resp := parseResponse(t, sendRequest(s, "tools/call", 1, mcpCallToolParams{
-		Name:      "download_file",
-		Arguments: map[string]any{"path": "/snapshots/abc/data.pcap", "dest": dest},
-	}))
+func callDownloadFile(t *testing.T, s *mcpServer, args map[string]any) (string, bool) {
+	t.Helper()
+	resp := parseResponse(t, sendRequest(s, "tools/call", 1, mcpCallToolParams{Name: "download_file", Arguments: args}))
 	if resp.Error != nil {
 		t.Fatalf("Unexpected error: %v", resp.Error)
 	}
 	result := resp.Result.(map[string]any)
-	if result["isError"] != nil && result["isError"].(bool) {
-		t.Fatalf("Expected no error, got: %v", result["content"])
-	}
+	isError, _ := result["isError"].(bool)
+	return result["content"].([]any)[0].(map[string]any)["text"].(string), isError
+}
 
-	text := result["content"].([]any)[0].(map[string]any)["text"].(string)
-	var downloadResult map[string]any
-	if err := json.Unmarshal([]byte(text), &downloadResult); err != nil {
-		t.Fatalf("Failed to parse download result JSON: %v", err)
-	}
-	if downloadResult["path"] != dest {
-		t.Errorf("Expected path %q, got %q", dest, downloadResult["path"])
-	}
-	if downloadResult["size"].(float64) != float64(len(fileContent)) {
-		t.Errorf("Expected size %d, got %v", len(fileContent), downloadResult["size"])
-	}
-
-	// Verify the file was actually written
-	content, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("Failed to read downloaded file: %v", err)
-	}
-	if string(content) != fileContent {
-		t.Errorf("Expected file content %q, got %q", fileContent, string(content))
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("Expected %s to stay empty, got %v (err %v)", dir, entries, err)
 	}
 }
 
-func TestMCP_DownloadFile_CustomDest(t *testing.T) {
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("data"))
-	}))
-	defer mockServer.Close()
+func TestMCP_DownloadFile(t *testing.T) {
+	const fileContent = "test pcap data content"
+	for _, tc := range []struct {
+		name, path, dest, wantFile string
+	}{
+		{"default-name", "/mcp/snapshots/abc/pcap", "", "abc.pcap"},
+		{"hub-filename", "/mcp/snapshots/abc/pcap?filename=capture.pcap&nodes=n1", "", "capture.pcap"},
+		{"custom-dest", "mcp/snapshots/abc/pcap", "custom-name.pcapng", "custom-name.pcapng"},
+		{"entry", "/mcp/entries/node-1/42/pcap", "", "node-1-42.pcap"},
+		{"snapshot-entry", "/mcp/snapshots/abc/dissections/d1/entries/7/pcap", "", "abc-d1-7.pcap"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requested := make(chan string, 1)
+			s, mockServer := newTestMCPServerWithMockBackend(func(w http.ResponseWriter, r *http.Request) {
+				requested <- r.URL.String()
+				_, _ = w.Write([]byte(fileContent))
+			})
+			defer mockServer.Close()
+			s.downloadDir = t.TempDir()
 
-	tmpDir := t.TempDir()
-	customDest := filepath.Join(tmpDir, "custom-name.pcap")
+			args := map[string]any{"path": tc.path}
+			if tc.dest != "" {
+				args["dest"] = tc.dest
+			}
+			text, isError := callDownloadFile(t, s, args)
+			if isError {
+				t.Fatalf("Expected no error, got: %s", text)
+			}
+			if got, want := <-requested, "/"+strings.TrimPrefix(tc.path, "/"); got != want {
+				t.Errorf("Expected the Hub to be asked for %q, got %q", want, got)
+			}
 
-	s := &mcpServer{
-		httpClient:         &http.Client{},
-		stdin:              &bytes.Buffer{},
-		stdout:             &bytes.Buffer{},
-		hubBaseURL:         mockServer.URL + "/api/mcp",
-		backendInitialized: true,
-		downloadDir:        tmpDir,
-	}
-	resp := parseResponse(t, sendRequest(s, "tools/call", 1, mcpCallToolParams{
-		Name:      "download_file",
-		Arguments: map[string]any{"path": "/snapshots/abc/export.pcap", "dest": customDest},
-	}))
-	result := resp.Result.(map[string]any)
-	if result["isError"] != nil && result["isError"].(bool) {
-		t.Fatalf("Expected no error, got: %v", result["content"])
-	}
-
-	text := result["content"].([]any)[0].(map[string]any)["text"].(string)
-	var downloadResult map[string]any
-	if err := json.Unmarshal([]byte(text), &downloadResult); err != nil {
-		t.Fatalf("Failed to parse download result JSON: %v", err)
-	}
-	if downloadResult["path"] != customDest {
-		t.Errorf("Expected path %q, got %q", customDest, downloadResult["path"])
-	}
-
-	if _, err := os.Stat(customDest); os.IsNotExist(err) {
-		t.Error("Expected file to exist at custom destination")
+			var downloadResult map[string]any
+			if err := json.Unmarshal([]byte(text), &downloadResult); err != nil {
+				t.Fatalf("Failed to parse download result JSON: %v", err)
+			}
+			dest := filepath.Join(s.downloadDir, tc.wantFile)
+			if downloadResult["path"] != dest {
+				t.Errorf("Expected path %q, got %q", dest, downloadResult["path"])
+			}
+			if downloadResult["size"].(float64) != float64(len(fileContent)) {
+				t.Errorf("Expected size %d, got %v", len(fileContent), downloadResult["size"])
+			}
+			content, err := os.ReadFile(dest)
+			if err != nil || string(content) != fileContent {
+				t.Fatalf("Expected file content %q, got %q (err %v)", fileContent, content, err)
+			}
+			if runtime.GOOS != "windows" {
+				if info, err := os.Stat(dest); err != nil || info.Mode().Perm() != 0o600 {
+					t.Errorf("Expected mode 0600, got %v (err %v)", info, err)
+				}
+			}
+		})
 	}
 }
 
-// TestMCP_DownloadFile_RejectsTraversal locks in the CWE-22 fix: a dest that
-// escapes the confined download dir (via "../" or an absolute path outside it)
-// and a 'path' containing ".." segments must be refused, and nothing written.
-func TestMCP_DownloadFile_RejectsTraversal(t *testing.T) {
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestMCP_DownloadFile_RejectsUnsafeRequests(t *testing.T) {
+	var hubCalls atomic.Int32
+	s, mockServer := newTestMCPServerWithMockBackend(func(w http.ResponseWriter, r *http.Request) {
+		hubCalls.Add(1)
 		_, _ = w.Write([]byte("data"))
-	}))
+	})
 	defer mockServer.Close()
-
-	baseDir := t.TempDir()
+	s.downloadDir = t.TempDir()
 	outsideDir := t.TempDir()
-	s := &mcpServer{
-		httpClient:         &http.Client{},
-		stdin:              &bytes.Buffer{},
-		stdout:             &bytes.Buffer{},
-		hubBaseURL:         mockServer.URL + "/api/mcp",
-		backendInitialized: true,
-		downloadDir:        baseDir,
-	}
 
-	cases := []struct {
+	const pcapPath = "/mcp/snapshots/abc/pcap"
+	for _, tc := range []struct {
 		name string
 		args map[string]any
 	}{
-		{"relative-traversal", map[string]any{"path": "/snapshots/abc/data.pcap", "dest": "../escaped.pcap"}},
-		{"absolute-outside-base", map[string]any{"path": "/snapshots/abc/data.pcap", "dest": filepath.Join(outsideDir, "escaped.pcap")}},
-		{"path-dotdot", map[string]any{"path": "/snapshots/../../etc/passwd", "dest": "ok.pcap"}},
-	}
-	for _, tc := range cases {
+		{"dest-traversal", map[string]any{"path": pcapPath, "dest": "../escaped.pcap"}},
+		{"dest-absolute", map[string]any{"path": pcapPath, "dest": filepath.Join(outsideDir, "escaped.pcap")}},
+		{"dest-subdirectory", map[string]any{"path": pcapPath, "dest": "sub/escaped.pcap"}},
+		{"dest-hidden", map[string]any{"path": pcapPath, "dest": ".escaped.pcap"}},
+		{"dest-config-file", map[string]any{"path": pcapPath, "dest": "kubeshark.yaml"}},
+		{"dest-no-extension", map[string]any{"path": pcapPath, "dest": "Makefile"}},
+		{"hub-filename-config-file", map[string]any{"path": pcapPath + "?filename=kubeshark.yaml"}},
+		{"path-dotdot", map[string]any{"path": "/mcp/snapshots/../../scripts/env"}},
+		{"path-encoded-dotdot", map[string]any{"path": "/mcp/snapshots/%2e%2e/pcap"}},
+		{"path-backslash", map[string]any{"path": `/mcp/snapshots/..\..\scripts/pcap`}},
+		{"path-fragment", map[string]any{"path": pcapPath + "#x"}},
+		{"path-not-a-download", map[string]any{"path": "/scripts/env"}},
+		{"path-unknown-query", map[string]any{"path": pcapPath + "?redirect=x"}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := parseResponse(t, sendRequest(s, "tools/call", 1, mcpCallToolParams{
-				Name:      "download_file",
-				Arguments: tc.args,
-			}))
-			result := resp.Result.(map[string]any)
-			if result["isError"] == nil || !result["isError"].(bool) {
-				t.Fatalf("Expected an error for %s, got: %v", tc.name, result["content"])
+			if text, isError := callDownloadFile(t, s, tc.args); !isError {
+				t.Fatalf("Expected an error, got: %s", text)
 			}
 		})
 	}
 
-	if _, err := os.Stat(filepath.Join(outsideDir, "escaped.pcap")); !os.IsNotExist(err) {
-		t.Error("File was written outside the confined download directory")
+	if n := hubCalls.Load(); n != 0 {
+		t.Errorf("Expected rejected requests never to reach the Hub, got %d calls", n)
 	}
+	assertEmptyDir(t, s.downloadDir)
+	assertEmptyDir(t, outsideDir)
 }
 
-// TestMCP_DownloadFile_RejectsSymlinkEscape covers the non-lexical half of the
-// CWE-22 fix: a dest that stays inside the download dir lexically but resolves
-// outside it through a symlink must be refused.
-func TestMCP_DownloadFile_RejectsSymlinkEscape(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation on Windows requires elevated rights")
-	}
-
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("data"))
-	}))
+func TestMCP_DownloadFile_KeepsExistingFiles(t *testing.T) {
+	s, mockServer := newTestMCPServerWithMockBackend(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("replacement"))
+	})
 	defer mockServer.Close()
-
-	baseDir := t.TempDir()
+	s.downloadDir = t.TempDir()
 	outsideDir := t.TempDir()
 
-	// A symlinked subdirectory inside the base, pointing outside it.
-	if err := os.Symlink(outsideDir, filepath.Join(baseDir, "linkdir")); err != nil {
-		t.Fatalf("Failed to create dir symlink: %v", err)
+	existing := filepath.Join(s.downloadDir, "existing.pcap")
+	if err := os.WriteFile(existing, []byte("original"), 0o755); err != nil {
+		t.Fatalf("Failed to seed existing file: %v", err)
 	}
-	// A symlinked file inside the base, pointing at a file outside it.
 	victim := filepath.Join(outsideDir, "victim.pcap")
 	if err := os.WriteFile(victim, []byte("original"), 0o600); err != nil {
 		t.Fatalf("Failed to seed victim file: %v", err)
 	}
-	if err := os.Symlink(victim, filepath.Join(baseDir, "linkfile.pcap")); err != nil {
-		t.Fatalf("Failed to create file symlink: %v", err)
+	dests := []string{"existing.pcap"}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(victim, filepath.Join(s.downloadDir, "link.pcap")); err != nil {
+			t.Fatalf("Failed to create file symlink: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(outsideDir, "missing.pcap"), filepath.Join(s.downloadDir, "dangling.pcap")); err != nil {
+			t.Fatalf("Failed to create dangling symlink: %v", err)
+		}
+		dests = append(dests, "link.pcap", "dangling.pcap")
 	}
 
-	s := &mcpServer{
-		httpClient:         &http.Client{},
-		stdin:              &bytes.Buffer{},
-		stdout:             &bytes.Buffer{},
-		hubBaseURL:         mockServer.URL + "/api/mcp",
-		backendInitialized: true,
-		downloadDir:        baseDir,
+	for _, dest := range dests {
+		if text, isError := callDownloadFile(t, s, map[string]any{"path": "/mcp/snapshots/abc/pcap", "dest": dest}); !isError {
+			t.Errorf("Expected writing %s to be refused, got: %s", dest, text)
+		}
 	}
 
-	cases := []struct {
-		name string
-		dest string
-	}{
-		{"through-symlinked-dir", "linkdir/escaped.pcap"},
-		{"dest-is-symlink", "linkfile.pcap"},
+	for _, f := range []string{existing, victim} {
+		if content, err := os.ReadFile(f); err != nil || string(content) != "original" {
+			t.Errorf("%s was modified: %q, err %v", f, content, err)
+		}
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			resp := parseResponse(t, sendRequest(s, "tools/call", 1, mcpCallToolParams{
-				Name:      "download_file",
-				Arguments: map[string]any{"path": "/snapshots/abc/data.pcap", "dest": tc.dest},
-			}))
-			result := resp.Result.(map[string]any)
-			if result["isError"] == nil || !result["isError"].(bool) {
-				t.Fatalf("Expected an error for %s, got: %v", tc.name, result["content"])
-			}
-		})
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(existing); err != nil || info.Mode().Perm() != 0o755 {
+			t.Errorf("Existing file mode changed: %v, err %v", info, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(outsideDir, "missing.pcap")); !os.IsNotExist(err) {
+		t.Error("Download followed a dangling symlink out of the download directory")
+	}
+}
+
+func TestMCP_DownloadFile_RefusesRedirects(t *testing.T) {
+	var followed atomic.Bool
+	s, mockServer := newTestMCPServerWithMockBackend(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp/snapshots/abc/pcap" {
+			http.Redirect(w, r, "/mcp/snapshots/other/pcap", http.StatusTemporaryRedirect)
+			return
+		}
+		followed.Store(true)
+		_, _ = w.Write([]byte("data"))
+	})
+	defer mockServer.Close()
+	s.downloadDir = t.TempDir()
+
+	if text, isError := callDownloadFile(t, s, map[string]any{"path": "/mcp/snapshots/abc/pcap"}); !isError {
+		t.Fatalf("Expected the redirect to be refused, got: %s", text)
+	}
+	if followed.Load() {
+		t.Error("Download followed a redirect")
+	}
+	assertEmptyDir(t, s.downloadDir)
+}
+
+func TestMCPDownloadDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	t.Setenv(mcpDownloadDirEnv, "")
+	if dir, err := mcpDownloadDir(); err != nil || dir != filepath.Join(home, ".kubeshark", "downloads") {
+		t.Errorf("Expected the default under ~/.kubeshark, got %q (err %v)", dir, err)
 	}
 
-	if _, err := os.Stat(filepath.Join(outsideDir, "escaped.pcap")); !os.IsNotExist(err) {
-		t.Error("File was written outside the base through a symlinked directory")
+	for _, dir := range []string{filepath.Join(home, "Downloads"), filepath.Join(home, ".kubeshark", "downloads"), t.TempDir()} {
+		t.Setenv(mcpDownloadDirEnv, dir)
+		if got, err := mcpDownloadDir(); err != nil || got != dir {
+			t.Errorf("Expected %q to be accepted, got %q (err %v)", dir, got, err)
+		}
 	}
-	if content, err := os.ReadFile(victim); err != nil || string(content) != "original" {
-		t.Errorf("Victim file outside the base was modified: %q, err %v", content, err)
+
+	rejected := []string{
+		filepath.VolumeName(home) + string(filepath.Separator),
+		filepath.Dir(home),
+		home,
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".kube"),
+		filepath.Join(home, ".kubeshark"),
+	}
+	if runtime.GOOS != "windows" {
+		alias := filepath.Join(t.TempDir(), "home-alias")
+		if err := os.Symlink(home, alias); err != nil {
+			t.Fatalf("Failed to create home symlink: %v", err)
+		}
+		rejected = append(rejected, alias)
+	}
+	for _, dir := range rejected {
+		t.Setenv(mcpDownloadDirEnv, dir)
+		if got, err := mcpDownloadDir(); err == nil {
+			t.Errorf("Expected %q to be rejected, got %q", dir, got)
+		}
 	}
 }
 
