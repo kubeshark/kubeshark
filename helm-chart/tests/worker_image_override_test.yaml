@@ -1,0 +1,64 @@
+suite: worker image override
+templates:
+  - templates/09-worker-daemon-set.yaml
+tests:
+  - it: uses the overridden worker image in every worker container
+    set:
+      tap.persistentStorage: true
+      tap.docker.overrideImage.worker: registry.example.com/team/worker:custom
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 2
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 2
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: registry.example.com/team/worker:custom
+      - equal:
+          path: spec.template.spec.initContainers[1].image
+          value: registry.example.com/team/worker:custom
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/team/worker:custom
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: registry.example.com/team/worker:custom
+
+  - it: prefers the overridden worker image to the overridden tag
+    set:
+      tap.persistentStorage: true
+      tap.docker.overrideTag.worker: v1.2.3
+      tap.docker.overrideImage.worker: registry.example.com/team/worker:custom
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: registry.example.com/team/worker:custom
+      - equal:
+          path: spec.template.spec.initContainers[1].image
+          value: registry.example.com/team/worker:custom
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/team/worker:custom
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: registry.example.com/team/worker:custom
+
+  - it: uses the overridden worker tag when no image is overridden
+    set:
+      tap.persistentStorage: true
+      tap.docker.overrideTag.worker: v1.2.3
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: docker.io/kubeshark/worker:v1.2.3
+      - equal:
+          path: spec.template.spec.initContainers[1].image
+          value: docker.io/kubeshark/worker:v1.2.3
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/kubeshark/worker:v1.2.3
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: docker.io/kubeshark/worker:v1.2.3
