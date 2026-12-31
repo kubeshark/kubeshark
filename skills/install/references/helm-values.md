@@ -60,6 +60,7 @@ tap:
       enabled: true                  # Enable raw packet capture (needed for snapshots)
       storageSize: 1Gi               # FIFO buffer size per node
     dbMaxSize: 500Mi                 # Max L7 database size per node
+    afPacketRingSize: ""             # Kernel ring for af_packet capture per node (empty = 64Mi)
   delayedDissection:
     cpu: "1"                         # CPU for delayed dissection jobs
     memory: 4Gi                      # Memory for delayed dissection jobs

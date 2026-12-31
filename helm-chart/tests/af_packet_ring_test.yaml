@@ -1,0 +1,20 @@
+suite: AF_PACKET capture ring size
+templates:
+  - templates/09-worker-daemon-set.yaml
+tests:
+  - it: leaves the ring size to the worker by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].command
+          content: -af-packet-ring-size
+
+  - it: passes a configured ring size to the worker
+    set:
+      tap.capture.afPacketRingSize: 256Mi
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].command
+          content: -af-packet-ring-size
+      - contains:
+          path: spec.template.spec.containers[0].command
+          content: 256Mi
