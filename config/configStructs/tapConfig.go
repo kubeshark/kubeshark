@@ -454,10 +454,11 @@ type DissectionConfig struct {
 }
 
 type CaptureConfig struct {
-	Dissection  DissectionConfig `yaml:"dissection" json:"dissection"`
-	CaptureSelf bool             `yaml:"captureSelf" json:"captureSelf" default:"false"`
-	Raw         RawCaptureConfig `yaml:"raw" json:"raw"`
-	DbMaxSize   string           `yaml:"dbMaxSize" json:"dbMaxSize" default:"500Mi"`
+	Dissection       DissectionConfig `yaml:"dissection" json:"dissection"`
+	CaptureSelf      bool             `yaml:"captureSelf" json:"captureSelf" default:"false"`
+	Raw              RawCaptureConfig `yaml:"raw" json:"raw"`
+	DbMaxSize        string           `yaml:"dbMaxSize" json:"dbMaxSize" default:"500Mi"`
+	AfPacketRingSize string           `yaml:"afPacketRingSize" json:"afPacketRingSize" default:""`
 }
 
 type TapConfig struct {

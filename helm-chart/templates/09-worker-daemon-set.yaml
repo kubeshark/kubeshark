@@ -80,6 +80,10 @@ spec:
             - '{{ .Values.tap.metrics.port }}'
             - -packet-capture
             - '{{ .Values.tap.packetCapture }}'
+          {{- with .Values.tap.capture.afPacketRingSize }}
+            - -af-packet-ring-size
+            - '{{ . }}'
+          {{- end }}
             - -loglevel
             - '{{ .Values.logLevel | default "warning" }}'
           {{- if not .Values.tap.tls }}
