@@ -20,7 +20,7 @@ spec:
   ingressClassName: {{ .Values.tap.ingress.className }}
   {{- end }}
   rules:
-    - host: {{ .Values.tap.ingress.host }}
+    - host: {{ .Values.tap.ingress.host | quote }}
       http:
         paths:
           - backend:

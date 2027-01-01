@@ -1,0 +1,12 @@
+suite: ingress
+templates:
+  - templates/10-ingress.yaml
+tests:
+  - it: renders a wildcard hostname as a string
+    set:
+      tap.ingress.enabled: true
+      tap.ingress.host: "*.example.com"
+    asserts:
+      - equal:
+          path: spec.rules[0].host
+          value: "*.example.com"
